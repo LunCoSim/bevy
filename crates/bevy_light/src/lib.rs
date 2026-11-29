@@ -172,6 +172,8 @@ impl Plugin for LightPlugin {
         app.init_resource::<GlobalAmbientLight>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
+            .init_resource::<DirectionalShadowCasterPublication>()
+            .init_resource::<LocalShadowCasterPublication>()
             .init_asset::<ScatteringMedium>()
             .register_required_components::<Camera3d, Clusters>()
             .configure_sets(
@@ -219,6 +221,11 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::UpdateLightFrusta)
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
+                    publish_shadow_caster_visibility
+                        .in_set(SimulationLightSystems::CheckLightVisibility)
+                        .after(check_dir_light_mesh_visibility)
+                        .after(check_point_light_mesh_visibility)
+                        .before(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
                     (
                         check_dir_light_mesh_visibility,
                         check_point_light_mesh_visibility,
@@ -324,6 +331,41 @@ pub enum ShadowFilteringMethod {
     Temporal,
 }
 
+/// Directional shadow-caster memberships selected this frame.
+///
+/// [`check_dir_light_mesh_visibility`] fills it with the retained per-view
+/// unions; [`publish_shadow_caster_visibility`] marks them visible and drains it.
+#[derive(Resource, Default)]
+pub struct DirectionalShadowCasterPublication(Vec<Arc<Vec<Entity>>>);
+
+/// Point and spot shadow-caster memberships selected this frame.
+///
+/// [`check_point_light_mesh_visibility`] fills it with the retained per-view
+/// unions; [`publish_shadow_caster_visibility`] marks them visible and drains it.
+#[derive(Resource, Default)]
+pub struct LocalShadowCasterPublication(Vec<Arc<Vec<Entity>>>);
+
+/// Mark every shadow caster selected by the light-visibility systems as
+/// visible for this frame.
+///
+/// Lights read their own [`ViewVisibility`] while selecting casters, so the
+/// selection systems cannot write it. This system runs after both of them with
+/// a cached query, instead of a deferred command that would rebuild a query
+/// and take exclusive world access every frame. Both publications are drained,
+/// so a selection system that did not run this frame publishes nothing.
+pub fn publish_shadow_caster_visibility(
+    mut directional: ResMut<DirectionalShadowCasterPublication>,
+    mut local: ResMut<LocalShadowCasterPublication>,
+    mut visibility: Query<&mut ViewVisibility>,
+) {
+    for entities in directional.0.drain(..).chain(local.0.drain(..)) {
+        let mut iter = visibility.iter_many_mut(entities.iter()).matched();
+        while let Some(mut view_visibility) = iter.fetch_next() {
+            view_visibility.set_visible();
+        }
+    }
+}
+
 /// Main-world identity of the directional light selected for a material's direct-light response.
 #[derive(Resource, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaterialResponseLight(pub Option<Entity>);
@@ -351,7 +393,7 @@ pub enum SimulationLightSystems {
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
-    mut commands: Commands,
+    mut published: ResMut<DirectionalShadowCasterPublication>,
     mut directional_lights: Query<
         (
             Entity,
@@ -676,19 +718,10 @@ pub fn check_dir_light_mesh_visibility(
         }
     }
 
-    // ViewVisibility is a per-frame union. Borrow retained immutable membership
-    // through a shared lease instead of rebuilding a per-caster deferred queue.
-    if !publication.is_empty() {
-        commands.queue(move |world: &mut World| {
-            let mut query = world.query::<&mut ViewVisibility>();
-            for entities in publication {
-                let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-                while let Some(mut visibility) = iter.fetch_next() {
-                    visibility.set_visible();
-                }
-            }
-        });
-    }
+    // ViewVisibility is a per-frame union. Hand the retained immutable
+    // memberships to `publish_shadow_caster_visibility`, which marks them in
+    // the same frame without exclusive world access.
+    published.0.append(&mut publication);
 }
 
 #[doc(hidden)]
@@ -1297,7 +1330,7 @@ fn publish_full_local_shadow_view<'a>(
 /// and reconciles changed casters, while republishing their per-frame visibility union.
 /// Entities with [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_point_light_mesh_visibility(
-    mut commands: Commands,
+    mut published: ResMut<LocalShadowCasterPublication>,
     visible_point_lights: Query<&VisibleEntities>,
     mut point_lights: Query<(
         Ref<PointLight>,
@@ -1619,17 +1652,8 @@ pub fn check_point_light_mesh_visibility(
         .spots
         .retain(|entity, _| checked_lights.contains(entity) && spot_lights.get(*entity).is_ok());
 
-    if !publication.is_empty() {
-        commands.queue(move |world: &mut World| {
-            let mut query = world.query::<&mut ViewVisibility>();
-            for entities in publication {
-                let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-                while let Some(mut visibility) = iter.fetch_next() {
-                    visibility.set_visible();
-                }
-            }
-        });
-    }
+    // Hand the retained memberships to `publish_shadow_caster_visibility`.
+    published.0.append(&mut publication);
 }
 
 /// Determines the LOD origin for spot and point light shadow maps.
@@ -1886,8 +1910,10 @@ mod directional_shadow_receiver_tests {
                     .id()
             })
             .collect();
+        world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
-        schedule.add_systems(check_point_light_mesh_visibility);
+        schedule.add_systems((check_point_light_mesh_visibility, publish_shadow_caster_visibility).chain());
         schedule.run(world);
         let spot_list = |world: &World| {
             world
@@ -2063,8 +2089,10 @@ mod directional_shadow_receiver_tests {
                     .id()
             })
             .collect();
+        world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
-        schedule.add_systems(check_dir_light_mesh_visibility);
+        schedule.add_systems((check_dir_light_mesh_visibility, publish_shadow_caster_visibility).chain());
         schedule.run(world);
         let list = |world: &World| {
             world
