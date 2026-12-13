@@ -10,6 +10,7 @@ const BORDER_RIGHT: u32 = 1024u;
 const BORDER_BOTTOM: u32 = 2048u;
 const BORDER_ANY: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
 const INVERT: u32 = 4096u;
+const GLYPH: u32 = 8192u;
 
 fn enabled(flags: u32, mask: u32) -> bool {
     return (flags & mask) != 0u;
@@ -251,9 +252,26 @@ fn draw_uinode_background(
     return vec4(color.rgb, saturate(color.a * t));
 }
 
+/// Glyph coverage as it has to be to look right under linear-space alpha blending.
+///
+/// Font rasterizers and browsers assume coverage is blended on encoded (sRGB) values.
+/// Blended in linear space, dark text turns thin and grey and light text turns heavy.
+/// Dark text takes the full correction; light text a milder one, as it often sits on a
+/// coloured surface and not on black.
+fn glyph_coverage(coverage: f32, text_color: vec3<f32>) -> f32 {
+    let luminance = dot(text_color, vec3(0.2126, 0.7152, 0.0722));
+    let lightness = smoothstep(0.45, 0.75, pow(luminance, 1.0 / 2.2));
+    let dark = 1.0 - pow(1.0 - coverage, 2.2);
+    let light = pow(coverage, 1.4);
+    return mix(dark, light, lightness);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
+    var texture_color = textureSample(sprite_texture, sprite_sampler, in.uv);
+    if enabled(in.flags, GLYPH) {
+        texture_color.a = glyph_coverage(texture_color.a, in.color.rgb);
+    }
 
     // Only use the color sampled from the texture if the `TEXTURED` flag is enabled.
     // This allows us to draw both textured and untextured shapes together in the same batch.

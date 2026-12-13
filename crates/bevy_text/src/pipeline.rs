@@ -15,13 +15,13 @@ use parley::{Alignment, AlignmentOptions, Layout, PositionedLayoutItem, StylePro
 use swash::FontRef;
 
 use crate::{
-    add_glyph_to_atlas,
+    add_subpixel_glyph_to_atlas,
     error::TextError,
-    get_glyph_atlas_info,
+    get_subpixel_glyph_atlas_info,
     parley_context::{FontCx, LayoutCx, ScaleCx},
-    ComputedTextBlock, Font, FontAtlasKey, FontAtlasSet, FontHinting, FontSmoothing, FontSource,
-    Justify, LetterSpacing, LineBreak, LineHeight, PositionedGlyph, TextBounds, TextEntity,
-    TextFont, TextLayout,
+    subpixel_position, ComputedTextBlock, Font, FontAtlasKey, FontAtlasSet, FontHinting,
+    FontSmoothing, FontSource, Justify, LetterSpacing, LineBreak, LineHeight, PositionedGlyph,
+    TextBounds, TextEntity, TextFont, TextLayout,
 };
 use crate::{RemSize, TextBrush};
 
@@ -393,9 +393,18 @@ impl TextPipeline {
 
                             let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
 
-                            let atlas_info = match get_glyph_atlas_info(
+                            // Antialiased glyphs keep their fractional advance in the
+                            // bitmap, so the quad itself lands on whole pixels.
+                            let (pen_x, bin) = if font_smoothing == FontSmoothing::None {
+                                (glyph.x.floor(), 0)
+                            } else {
+                                subpixel_position(glyph.x)
+                            };
+
+                            let atlas_info = match get_subpixel_glyph_atlas_info(
                                 font_atlases,
                                 crate::GlyphCacheKey { glyph_id },
+                                bin,
                             ) {
                                 Some(info) => info,
                                 None => {
@@ -413,27 +422,29 @@ impl TextPipeline {
                                                 .build(),
                                         );
                                     }
-                                    add_glyph_to_atlas(
+                                    add_subpixel_glyph_to_atlas(
                                         font_atlases,
                                         textures,
                                         maybe_scaler.as_mut().unwrap(),
                                         font_smoothing,
                                         glyph_id,
+                                        bin,
                                     )?
                                 }
                             };
 
-                            let glyph_pos = Vec2::new(glyph.x, glyph.y);
+                            let glyph_pos = Vec2::new(
+                                pen_x,
+                                if font_smoothing == FontSmoothing::None {
+                                    glyph.y.floor()
+                                } else {
+                                    glyph.y.round()
+                                },
+                            );
                             let size = atlas_info.rect.size();
 
                             layout_info.glyphs.push(PositionedGlyph {
-                                position: size / 2.
-                                    + if font_smoothing == FontSmoothing::None {
-                                        glyph_pos.floor()
-                                    } else {
-                                        glyph_pos
-                                    }
-                                    + atlas_info.offset,
+                                position: size / 2. + glyph_pos + atlas_info.offset,
                                 atlas_info,
                                 section_index,
                                 line_index: line_index as u32,

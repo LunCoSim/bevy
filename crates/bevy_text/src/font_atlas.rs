@@ -10,6 +10,17 @@ use crate::{FontSmoothing, GlyphAtlasInfo, GlyphAtlasLocation, TextError};
 /// Padding in pixels between glyph textures and the font atlas edges.
 const GLYPH_ATLAS_PADDING: u32 = 2;
 
+/// Number of horizontal subpixel positions each antialiased glyph is rasterized at.
+pub const SUBPIXEL_BINS: u8 = 4;
+
+/// Splits a horizontal pen position into the whole pixel it is drawn at and the
+/// subpixel bin whose bitmap carries the remaining fraction.
+pub fn subpixel_position(x: f32) -> (f32, u8) {
+    let steps = (x * f32::from(SUBPIXEL_BINS)).round() as i64;
+    let bins = i64::from(SUBPIXEL_BINS);
+    (steps.div_euclid(bins) as f32, steps.rem_euclid(bins) as u8)
+}
+
 /// Key identifying a glyph
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GlyphCacheKey {
@@ -33,7 +44,7 @@ pub struct FontAtlas {
     /// Used to update the [`TextureAtlasLayout`].
     pub dynamic_texture_atlas_builder: DynamicTextureAtlasBuilder,
     /// A mapping between subpixel-offset glyphs and their [`GlyphAtlasLocation`].
-    pub glyph_to_atlas_index: HashMap<GlyphCacheKey, GlyphAtlasLocation>,
+    pub glyph_to_atlas_index: HashMap<(GlyphCacheKey, u8), GlyphAtlasLocation>,
     /// The layout for the font atlas.
     pub texture_atlas: TextureAtlasLayout,
     /// The texture where this font atlas is located
@@ -72,12 +83,21 @@ impl FontAtlas {
 
     /// Get the [`GlyphAtlasLocation`] for a subpixel-offset glyph.
     pub fn get_glyph_index(&self, cache_key: GlyphCacheKey) -> Option<GlyphAtlasLocation> {
-        self.glyph_to_atlas_index.get(&cache_key).copied()
+        self.get_subpixel_glyph_index(cache_key, 0)
+    }
+
+    /// Get the [`GlyphAtlasLocation`] of a glyph rasterized for a subpixel bin.
+    pub fn get_subpixel_glyph_index(
+        &self,
+        cache_key: GlyphCacheKey,
+        bin: u8,
+    ) -> Option<GlyphAtlasLocation> {
+        self.glyph_to_atlas_index.get(&(cache_key, bin)).copied()
     }
 
     /// Checks if the given subpixel-offset glyph is contained in this [`FontAtlas`].
     pub fn has_glyph(&self, cache_key: GlyphCacheKey) -> bool {
-        self.glyph_to_atlas_index.contains_key(&cache_key)
+        self.glyph_to_atlas_index.contains_key(&(cache_key, 0))
     }
 
     /// Add a glyph to the atlas, updating both its texture and layout.
@@ -99,6 +119,19 @@ impl FontAtlas {
         offset: Vec2,
         is_alpha_mask: bool,
     ) -> Result<(), TextError> {
+        self.add_subpixel_glyph(textures, key, 0, texture, offset, is_alpha_mask)
+    }
+
+    /// [`add_glyph`](Self::add_glyph) for the bitmap of one subpixel bin.
+    pub fn add_subpixel_glyph(
+        &mut self,
+        textures: &mut Assets<Image>,
+        key: GlyphCacheKey,
+        bin: u8,
+        texture: &Image,
+        offset: Vec2,
+        is_alpha_mask: bool,
+    ) -> Result<(), TextError> {
         let mut atlas_texture = textures
             .get_mut(&self.texture)
             .ok_or(TextError::MissingAtlasTexture)?;
@@ -109,7 +142,7 @@ impl FontAtlas {
             &mut atlas_texture,
         ) {
             self.glyph_to_atlas_index.insert(
-                key,
+                (key, bin),
                 GlyphAtlasLocation {
                     glyph_index,
                     offset,
@@ -142,12 +175,25 @@ pub fn add_glyph_to_atlas(
     font_smoothing: FontSmoothing,
     glyph_id: u16,
 ) -> Result<GlyphAtlasInfo, TextError> {
+    add_subpixel_glyph_to_atlas(font_atlases, textures, scaler, font_smoothing, glyph_id, 0)
+}
+
+/// [`add_glyph_to_atlas`] for the bitmap of one subpixel bin.
+pub fn add_subpixel_glyph_to_atlas(
+    font_atlases: &mut Vec<FontAtlas>,
+    textures: &mut Assets<Image>,
+    scaler: &mut Scaler,
+    font_smoothing: FontSmoothing,
+    glyph_id: u16,
+    bin: u8,
+) -> Result<GlyphAtlasInfo, TextError> {
     let (glyph_texture, offset, is_alpha_mask) =
-        get_outlined_glyph_texture(scaler, glyph_id, font_smoothing)?;
+        render_glyph_texture(scaler, glyph_id, font_smoothing, bin)?;
     let mut add_char_to_font_atlas = |atlas: &mut FontAtlas| -> Result<(), TextError> {
-        atlas.add_glyph(
+        atlas.add_subpixel_glyph(
             textures,
             GlyphCacheKey { glyph_id },
+            bin,
             &glyph_texture,
             offset,
             is_alpha_mask,
@@ -172,9 +218,10 @@ pub fn add_glyph_to_atlas(
 
         let mut new_atlas = FontAtlas::new(textures, UVec2::splat(containing), font_smoothing);
 
-        new_atlas.add_glyph(
+        new_atlas.add_subpixel_glyph(
             textures,
             GlyphCacheKey { glyph_id },
+            bin,
             &glyph_texture,
             offset,
             is_alpha_mask,
@@ -183,7 +230,7 @@ pub fn add_glyph_to_atlas(
         font_atlases.push(new_atlas);
     }
 
-    get_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id })
+    get_subpixel_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id }, bin)
         .ok_or(TextError::InconsistentAtlasState)
 }
 
@@ -197,12 +244,25 @@ pub fn get_outlined_glyph_texture(
     glyph_id: u16,
     font_smoothing: FontSmoothing,
 ) -> Result<(Image, Vec2, bool), TextError> {
+    render_glyph_texture(scaler, glyph_id, font_smoothing, 0)
+}
+
+fn render_glyph_texture(
+    scaler: &mut Scaler,
+    glyph_id: u16,
+    font_smoothing: FontSmoothing,
+    bin: u8,
+) -> Result<(Image, Vec2, bool), TextError> {
     let image = swash::scale::Render::new(&[
         swash::scale::Source::ColorOutline(0),
         swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
         swash::scale::Source::Outline,
     ])
     .format(swash::zeno::Format::Alpha)
+    .offset(swash::zeno::Vector::new(
+        f32::from(bin) / f32::from(SUBPIXEL_BINS),
+        0.0,
+    ))
     .render(scaler, glyph_id)
     .ok_or(TextError::FailedToGetGlyphImage(glyph_id))?;
 
@@ -264,9 +324,18 @@ pub fn get_glyph_atlas_info(
     font_atlases: &mut [FontAtlas],
     cache_key: GlyphCacheKey,
 ) -> Option<GlyphAtlasInfo> {
+    get_subpixel_glyph_atlas_info(font_atlases, cache_key, 0)
+}
+
+/// [`get_glyph_atlas_info`] for the bitmap of one subpixel bin.
+pub fn get_subpixel_glyph_atlas_info(
+    font_atlases: &mut [FontAtlas],
+    cache_key: GlyphCacheKey,
+    bin: u8,
+) -> Option<GlyphAtlasInfo> {
     font_atlases.iter().find_map(|atlas| {
         atlas
-            .get_glyph_index(cache_key)
+            .get_subpixel_glyph_index(cache_key, bin)
             .map(|location| GlyphAtlasInfo {
                 offset: location.offset,
                 rect: atlas.texture_atlas.textures[location.glyph_index].as_rect(),
@@ -274,6 +343,20 @@ pub fn get_glyph_atlas_info(
                 is_alpha_mask: location.is_alpha_mask,
             })
     })
+}
+
+#[cfg(test)]
+mod subpixel_tests {
+    use super::*;
+
+    #[test]
+    fn pen_positions_split_into_a_whole_pixel_and_a_bin() {
+        assert_eq!(subpixel_position(10.0), (10.0, 0));
+        assert_eq!(subpixel_position(10.3), (10.0, 1));
+        assert_eq!(subpixel_position(10.5), (10.0, 2));
+        assert_eq!(subpixel_position(10.9), (11.0, 0));
+        assert_eq!(subpixel_position(-0.25), (-1.0, 3));
+    }
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::IntoScheduleConfigs;
 use bevy_ecs::system::SystemParam;
 use bevy_image::{prelude::*, TRANSPARENT_IMAGE_HANDLE};
-use bevy_math::{proj, Affine2, FloatOrd, Rect, UVec4, Vec2};
+use bevy_math::{proj, Affine2, FloatOrd, Mat2, Rect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
@@ -1520,11 +1520,13 @@ pub fn extract_text_sections(
             continue;
         };
 
-        let transform = Affine2::from(*global_transform)
-            * Affine2::from_translation(
-                uinode.content_box().min
-                    - editable_text.map_or(Vec2::ZERO, |text| text.viewport.offset),
-            );
+        let transform = snap_to_pixel_grid(
+            Affine2::from(*global_transform)
+                * Affine2::from_translation(
+                    uinode.content_box().min
+                        - editable_text.map_or(Vec2::ZERO, |text| text.viewport.offset),
+                ),
+        );
 
         let clip = calculate_text_scroll_clip(editable_text, maybe_clip, uinode, global_transform);
 
@@ -1578,7 +1580,7 @@ pub fn extract_text_sections(
 
             glyphs.push(ExtractedGlyph {
                 color,
-                translation: *position,
+                translation: snap_glyph_center(*position, atlas_info.rect.size()),
                 rect: atlas_info.rect,
             });
 
@@ -1607,6 +1609,21 @@ pub fn extract_text_sections(
             }
         }
     }
+}
+
+/// Moves an unrotated, unscaled text origin onto a whole pixel. Glyph bitmaps
+/// are sampled linearly, so a fractional origin smears every stem.
+fn snap_to_pixel_grid(transform: Affine2) -> Affine2 {
+    if transform.matrix2.abs_diff_eq(Mat2::IDENTITY, 1e-4) {
+        Affine2::from_translation(transform.translation.round())
+    } else {
+        transform
+    }
+}
+
+/// The center of a glyph quad whose corner lies on a whole pixel.
+fn snap_glyph_center(center: Vec2, size: Vec2) -> Vec2 {
+    (center - size * 0.5).round() + size * 0.5
 }
 
 pub fn extract_text_shadows(
@@ -1661,11 +1678,13 @@ pub fn extract_text_shadows(
             continue;
         };
 
-        let node_transform = Affine2::from(*global_transform)
-            * Affine2::from_translation(
-                uinode.content_box().min + shadow.offset / uinode.inverse_scale_factor()
-                    - editable_text.map_or(Vec2::ZERO, |text| text.viewport.offset),
-            );
+        let node_transform = snap_to_pixel_grid(
+            Affine2::from(*global_transform)
+                * Affine2::from_translation(
+                    uinode.content_box().min + shadow.offset / uinode.inverse_scale_factor()
+                        - editable_text.map_or(Vec2::ZERO, |text| text.viewport.offset),
+                ),
+        );
 
         let clip = calculate_text_scroll_clip(editable_text, maybe_clip, uinode, global_transform);
 
@@ -1681,7 +1700,7 @@ pub fn extract_text_shadows(
         {
             glyphs.push(ExtractedGlyph {
                 color: shadow.color.into(),
-                translation: *position,
+                translation: snap_glyph_center(*position, atlas_info.rect.size()),
                 rect: atlas_info.rect,
             });
 
@@ -2042,6 +2061,8 @@ pub mod shader_flags {
     pub const BORDER_BOTTOM: u32 = 2048;
     pub const BORDER_ALL: u32 = BORDER_LEFT + BORDER_TOP + BORDER_RIGHT + BORDER_BOTTOM;
     pub const INVERT: u32 = 4096;
+    /// The quad samples a glyph's coverage mask.
+    pub const GLYPH: u32 = 8192;
 }
 
 pub fn queue_uinodes(
@@ -2396,7 +2417,7 @@ pub fn prepare_uinodes(
                                     position: vertex.0.extend(0.).into(),
                                     uv: vertex.1.into(),
                                     color,
-                                    flags: shader_flags::TEXTURED,
+                                    flags: shader_flags::TEXTURED | shader_flags::GLYPH,
                                     radius: [[0.0; 4]; 2],
                                     border: [0.0; 4],
                                     size: rect_size.into(),
