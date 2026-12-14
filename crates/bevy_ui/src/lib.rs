@@ -31,6 +31,7 @@ mod accessibility;
 pub use accessibility::AccessibilityUiSystems;
 // This module is not re-exported, but is instead made public.
 // This is intended to discourage accidental use of the experimental API.
+mod calc;
 pub mod experimental;
 mod focus;
 mod geometry;
@@ -39,6 +40,7 @@ mod stack;
 mod ui_node;
 
 use bevy_text::{detect_text_needs_rerender, EditableTextSystems};
+pub use calc::{CalcContext, CalcError, CalcExpression, CalcLength};
 pub use focus::*;
 pub use geometry::*;
 pub use gradients::*;
