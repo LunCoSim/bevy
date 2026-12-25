@@ -38,9 +38,13 @@ pub struct GpuMaterial {
     perceptual_roughness: f32,
     emissive: Vec3,
     metallic: f32,
-    _padding: Vec3,
+    flags: u32,
+    _padding: [u32; 2],
     reflectance: f32,
 }
+
+/// [`GpuMaterial::flags`]: the material is drawn on both of its sides.
+const MATERIAL_DOUBLE_SIDED: u32 = 1;
 
 impl_atomic_pod!(GpuMaterial, GpuMaterialBlob);
 
@@ -203,7 +207,8 @@ impl AssetState {
                 emissive,
                 metallic: material.metallic.clamp(0.0, 1.0),
                 reflectance: material.reflectance,
-                _padding: Vec3::ZERO,
+                flags: if material.double_sided { MATERIAL_DOUBLE_SIDED } else { 0 },
+                _padding: [0; 2],
             },
         );
 

@@ -41,25 +41,45 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     loop {
         let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
-            let ray_hit = resolve_ray_hit_full(ray);
+            var ray_hit = resolve_ray_hit_full(ray);
             let wo = -ray_direction;
+
+            // A surface has two sides. The rasterizer does not draw the back of a one-sided surface,
+            // so a camera ray goes on through it. Every other ray that arrives at a back is lit as
+            // the rasterizer lights the back of a two-sided surface: with the normal turned round.
+            let from_behind = dot(ray_hit.face_world_normal, wo) < 0.0;
+            if from_behind && !ray_hit.double_sided && p_bounce == 0.0 {
+                ray_origin = ray_hit.world_position + ray_hit.face_world_normal * ray_hit.ray_offset;
+                ray_t_min = RAY_T_MIN;
+                continue;
+            }
+            // The side the ray arrives at, and the shading normal on that side. Near a silhouette a
+            // smooth normal may still lean away from the ray; that is not the other side.
+            let near_side = select(ray_hit.face_world_normal, -ray_hit.face_world_normal, from_behind);
+            if dot(ray_hit.world_normal, near_side) < 0.0 {
+                ray_hit.world_normal = -ray_hit.world_normal;
+            }
             let NdotV = max(dot(ray_hit.world_normal, wo), 0.0001);
             let F_ab = F_AB(ray_hit.material.perceptual_roughness, NdotV);
 
             // Emissive contribution
             var mis_weight = 1.0;
-            if p_bounce != 0.0 { // Not first bounce
+            // Light sampling picks an emitter by its front, so the back of a two-sided one is found
+            // by this ray alone.
+            if p_bounce != 0.0 && !from_behind { // Not first bounce
                 let p_light = random_emissive_light_pdf(ray_hit, ray.t, NdotV);
                 mis_weight = power_heuristic(p_bounce, p_light);
             }
-            if dot(ray_hit.world_normal, wo) > 0.0 {
+            if (!from_behind || ray_hit.double_sided) && dot(ray_hit.world_normal, wo) > 0.0 {
                 radiance += mis_weight * throughput * ray_hit.material.emissive;
             }
 
             // Sample direct lighting, but only if the surface is not mirror-like
             let is_perfectly_specular = ray_hit.material.roughness <= MIRROR_ROUGHNESS_THRESHOLD && ray_hit.material.metallic > 0.9999;
             if !is_perfectly_specular {
-                let direct_lighting = sample_random_light(ray_hit.world_position, ray_hit.world_normal, &rng);
+                // The ray to the light starts clear of the surface, on the side it is seen from.
+                let lit_position = ray_hit.world_position + near_side * ray_hit.ray_offset;
+                let direct_lighting = sample_random_light(lit_position, ray_hit.world_normal, &rng);
 
                 mis_weight = 1.0;
                 if direct_lighting.brdf_rays_can_hit {
@@ -75,7 +95,9 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let next_bounce = evaluate_and_sample_brdf(wo, ray_hit.world_normal, ray_hit.material, F_ab, &rng);
             if next_bounce.pdf == 0.0 { break; }
             ray_direction = next_bounce.wi;
-            ray_origin = ray_hit.world_position + (ray_hit.geometric_world_normal * RAY_T_MIN);
+            // The next ray starts clear of the surface, on the side it leaves from.
+            let leaving_side = select(-1.0, 1.0, dot(near_side, ray_direction) >= 0.0);
+            ray_origin = ray_hit.world_position + near_side * (leaving_side * ray_hit.ray_offset);
             ray_t_min = RAY_T_MIN;
             p_bounce = next_bounce.pdf;
             throughput *= next_bounce.throughput;

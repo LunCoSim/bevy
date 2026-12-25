@@ -48,9 +48,14 @@ struct Material {
     perceptual_roughness: f32,
     emissive: vec3<f32>,
     metallic: f32,
-    _padding: vec3<f32>,
+    flags: u32,
+    _padding0: u32,
+    _padding1: u32,
     reflectance: f32,
 }
+
+/// The material is drawn on both of its sides (`StandardMaterial::double_sided`).
+const MATERIAL_DOUBLE_SIDED = 1u;
 
 const TEXTURE_MAP_NONE = 0xFFFFFFFFu;
 
@@ -99,7 +104,18 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
 
 const RAY_T_MIN = 0.001f;
-const RAY_T_MAX = 100000.0f;
+// Farther than the Moon is from the Earth: a scene's far bodies are geometry like its near ones.
+const RAY_T_MAX = 1.0e9f;
+// A single-precision position is exact to a few units in the last place of its largest coordinate,
+// in the world and in its mesh: 32 of them are 4 parts in a million. A ray that leaves a surface
+// starts that far off it, and never less than RAY_T_MIN, or it would start under the surface a few
+// kilometres from the origin and meet it again (Waechter and Binder, Ray Tracing Gems, chapter 6).
+const RAY_OFFSET_PER_UNIT = 4.0e-6f;
+
+fn largest_coordinate(v: vec3<f32>) -> f32 {
+    let a = abs(v);
+    return max(a.x, max(a.y, a.z));
+}
 
 const RAY_NO_CULL = 0xFFu;
 
@@ -142,6 +158,12 @@ struct ResolvedRayHitFull {
     triangle_area: f32,
     triangle_count: u32,
     material: ResolvedMaterial,
+    /// How far off `world_position`, along the geometric normal, a ray starts to be clear of this surface.
+    ray_offset: f32,
+    /// The triangle's own normal, on the side its winding makes its front.
+    face_world_normal: vec3<f32>,
+    /// The material is drawn on both of its sides.
+    double_sided: bool,
 }
 
 fn resolve_material(material: Material, uv: vec2<f32>) -> ResolvedMaterial {
@@ -230,6 +252,8 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     var world_normal = normalize(determinant_sign * (cofactor * local_normal));
 
     let geometric_world_normal = world_normal;
+    let local_face_normal = cross(vertices[1].position - vertices[0].position, vertices[2].position - vertices[0].position);
+    let face_world_normal = normalize(determinant_sign * (cofactor * local_face_normal));
     if material.normal_map_texture_id != TEXTURE_MAP_NONE {
         let TBN = calculate_tbn_mikktspace(world_normal, world_tangent);
         let T = TBN[0];
@@ -239,6 +263,11 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
         Nt.z = sqrt(max(1.0 - dot(Nt.xy, Nt.xy), 0.0)); // Reconstruct Z to support two-channel normal maps
         world_normal = normalize(Nt.x * T + Nt.y * B + Nt.z * N);
     }
+
+    let world_size = max(largest_coordinate(world_vertices[0]), max(largest_coordinate(world_vertices[1]), largest_coordinate(world_vertices[2])));
+    let mesh_size = max(largest_coordinate(vertices[0].position), max(largest_coordinate(vertices[1].position), largest_coordinate(vertices[2].position)));
+    let mesh_scale = max(length(transform_3x3[0]), max(length(transform_3x3[1]), length(transform_3x3[2])));
+    let ray_offset = max(RAY_T_MIN, RAY_OFFSET_PER_UNIT * max(world_size, mesh_size * mesh_scale));
 
     let triangle_edge0 = world_vertices[0] - world_vertices[1];
     let triangle_edge1 = world_vertices[0] - world_vertices[2];
@@ -256,5 +285,8 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
         triangle_area,
         instance_geometry_ids.triangle_count,
         resolved_material,
+        ray_offset,
+        face_world_normal,
+        (material.flags & MATERIAL_DOUBLE_SIDED) != 0u,
     );
 }
