@@ -76,4 +76,9 @@ impl Plugin for PathtracingPlugin {
 #[require(Hdr)]
 pub struct Pathtracer {
     pub reset: bool,
+    /// Radius of the lens opening, in world units. Zero is a pinhole: every distance is sharp.
+    pub aperture_radius: f32,
+    /// Distance from the camera, along its optical axis, of the plane that is in focus.
+    /// Used only with an opening.
+    pub focus_distance: f32,
 }

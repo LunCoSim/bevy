@@ -11,6 +11,12 @@ enable wgpu_ray_query;
 @group(1) @binding(1) var view_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> view: View;
 
+struct Lens {
+    aperture_radius: f32,
+    focus_distance: f32,
+}
+@group(1) @binding(3) var<uniform> lens: Lens;
+
 @compute @workgroup_size(8, 8, 1)
 fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.viewport.zw)) {
@@ -33,6 +39,21 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var ray_origin = view.world_position;
     var ray_direction = normalize((primary_ray_target.xyz / primary_ray_target.w) - ray_origin);
     var ray_t_min = 0.0;
+
+    // A lens with an opening. The pinhole ray fixes the point of the focus plane this pixel sees;
+    // the ray then leaves from a random point of the opening toward that point. Rays of one pixel
+    // meet in the focus plane and spread before and behind it, which is depth of field.
+    if lens.aperture_radius > 0.0 && lens.focus_distance > 0.0 {
+        let right = normalize(view.world_from_view[0].xyz);
+        let up = normalize(view.world_from_view[1].xyz);
+        let forward = -normalize(view.world_from_view[2].xyz);
+        let focus_point = ray_origin + ray_direction * (lens.focus_distance / dot(ray_direction, forward));
+        let disk = rand_vec2f(&rng);
+        let radius = lens.aperture_radius * sqrt(disk.x);
+        let angle = 6.28318530718 * disk.y;
+        ray_origin += right * (radius * cos(angle)) + up * (radius * sin(angle));
+        ray_direction = normalize(focus_point - ray_origin);
+    }
 
     // Path trace
     var radiance = vec3(0.0);

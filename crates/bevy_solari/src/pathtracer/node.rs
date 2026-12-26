@@ -8,12 +8,20 @@ use bevy_render::{
         binding_types::{texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
         CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
-        ImageSubresourceRange, PipelineCache, ShaderStages, StorageTextureAccess, TextureFormat,
+        ImageSubresourceRange, PipelineCache, ShaderStages, ShaderType, StorageTextureAccess,
+        TextureFormat, UniformBuffer,
     },
-    renderer::{RenderContext, RenderDevice, ViewQuery},
+    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
+
+/// The camera's lens as the shader reads it.
+#[derive(ShaderType)]
+struct PathtracerLens {
+    aperture_radius: f32,
+    focus_distance: f32,
+}
 
 /// Resource holding the pathtracer pipeline configuration.
 #[derive(Resource)]
@@ -37,6 +45,7 @@ pub fn init_pathtracer_pipelines(
                 texture_storage_2d(TextureFormat::Rgba32Float, StorageTextureAccess::ReadWrite),
                 texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly),
                 uniform_buffer::<ViewUniform>(true),
+                uniform_buffer::<PathtracerLens>(false),
             ),
         ),
     );
@@ -70,6 +79,7 @@ pub fn pathtracer(
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
     let (pathtracer_settings, accumulation_texture, camera, view_target, view_uniform_offset) =
@@ -88,6 +98,15 @@ pub fn pathtracer(
         return;
     };
 
+    let mut lens = UniformBuffer::from(PathtracerLens {
+        aperture_radius: pathtracer_settings.aperture_radius,
+        focus_distance: pathtracer_settings.focus_distance,
+    });
+    lens.write_buffer(&render_device, &render_queue);
+    let Some(lens_binding) = lens.binding() else {
+        return;
+    };
+
     let bind_group = render_device.create_bind_group(
         "pathtracer_bind_group",
         &pipeline_cache.get_bind_group_layout(&pathtracer_pipelines.bind_group_layout),
@@ -95,6 +114,7 @@ pub fn pathtracer(
             &accumulation_texture.0.default_view,
             view_target.get_unsampled_color_attachment().view,
             view_uniforms_binding,
+            lens_binding,
         )),
     );
 
