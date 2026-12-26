@@ -123,9 +123,11 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             p_bounce = next_bounce.pdf;
             throughput *= next_bounce.throughput;
 
-            // Russian roulette for early termination
-            let rr = saturate(luminance(throughput));
-            if rand_f(&rng) >= rr { break; }
+            // Russian roulette for early termination. The survival chance stays
+            // below one, so a path between lossless mirrors also ends, and the
+            // negated comparison ends a path whose throughput is not a number.
+            let rr = min(saturate(luminance(throughput)), 0.95);
+            if !(rand_f(&rng) < rr) { break; }
             throughput /= rr;
         } else {
             radiance += throughput * sample_environment_map_light(ray_direction);
