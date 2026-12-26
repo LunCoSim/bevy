@@ -2,7 +2,7 @@ use crate::{
     gpu_readback,
     render_asset::RenderAssets,
     render_resource::{
-        BindGroup, BindGroupEntries, Buffer, BufferUsages, PipelineCache,
+        BindGroup, BindGroupEntries, Buffer, BufferAsyncError, BufferUsages, PipelineCache,
         SpecializedRenderPipeline, SpecializedRenderPipelines, Texture, TextureUsages, TextureView,
     },
     renderer::RenderDevice,
@@ -56,17 +56,29 @@ pub struct ScreenshotCaptured {
     pub image: Image,
 }
 
+/// An event that is triggered when a screenshot could not be read back from the GPU because its
+/// buffer could not be mapped, for example after the device is lost.
+///
+/// No [`ScreenshotCaptured`] is triggered for that screenshot.
+#[derive(EntityEvent, Debug)]
+pub struct ScreenshotFailed {
+    pub entity: Entity,
+    /// Why the buffer could not be mapped.
+    pub error: BufferAsyncError,
+}
+
 /// A component that signals to the renderer to capture a screenshot this frame.
 ///
 /// This component should be spawned on a new entity with an observer that will trigger
-/// with [`ScreenshotCaptured`] when the screenshot is ready.
+/// with [`ScreenshotCaptured`] when the screenshot is ready, or with [`ScreenshotFailed`] if it
+/// could not be read back.
 ///
 /// Screenshots are captured asynchronously and may not be available immediately after the frame
 /// that the component is spawned on. The observer should be used to handle the screenshot when it
 /// is ready.
 ///
-/// Note that the screenshot entity will be despawned after the screenshot is captured and the
-/// observer is triggered.
+/// Note that the screenshot entity will be despawned after the screenshot is captured or has
+/// failed and the observer is triggered.
 ///
 /// # Usage
 ///
@@ -87,8 +99,8 @@ pub struct Screenshot(pub RenderTarget);
 #[derive(Component, Default)]
 pub struct Capturing;
 
-/// A marker component that indicates that a screenshot has been captured, the image is ready, and
-/// the screenshot entity can be despawned.
+/// A marker component that indicates that a screenshot has finished, either with its image ready
+/// or with a failed readback, and the screenshot entity can be despawned.
 #[derive(Component, Default)]
 pub struct Captured;
 
@@ -123,7 +135,9 @@ struct ScreenshotPreparedState {
 }
 
 #[derive(Resource, Deref, DerefMut)]
-pub struct CapturedScreenshots(pub Arc<Mutex<Receiver<(Entity, Image)>>>);
+pub struct CapturedScreenshots(
+    pub Arc<Mutex<Receiver<(Entity, Result<Image, BufferAsyncError>)>>>,
+);
 
 #[derive(Resource, Deref, DerefMut, Default)]
 struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
@@ -132,7 +146,7 @@ struct RenderScreenshotTargets(EntityHashMap<NormalizedRenderTarget>);
 struct RenderScreenshotsPrepared(EntityHashMap<ScreenshotPreparedState>);
 
 #[derive(Resource, Deref, DerefMut)]
-struct RenderScreenshotsSender(Sender<(Entity, Image)>);
+struct RenderScreenshotsSender(Sender<(Entity, Result<Image, BufferAsyncError>)>);
 
 /// Saves the captured screenshot to disk at the provided path.
 ///
@@ -263,9 +277,12 @@ pub fn trigger_screenshots(
     captured_screenshots: ResMut<CapturedScreenshots>,
 ) {
     let captured_screenshots = captured_screenshots.lock().unwrap();
-    while let Ok((entity, image)) = captured_screenshots.try_recv() {
+    while let Ok((entity, result)) = captured_screenshots.try_recv() {
         commands.entity(entity).insert(Captured);
-        commands.trigger(ScreenshotCaptured { image, entity });
+        match result {
+            Ok(image) => commands.trigger(ScreenshotCaptured { image, entity }),
+            Err(error) => commands.trigger(ScreenshotFailed { entity, error }),
+        }
     }
 }
 
@@ -718,12 +735,15 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             let buffer_slice = buffer.slice(..);
             // The polling for this map call is done every frame when the command queue is submitted.
             buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-                if let Err(err) = result {
-                    panic!("{}", err.to_string());
-                }
-                tx.try_send(()).unwrap();
+                tx.try_send(result).unwrap();
             });
-            rx.recv().await.unwrap();
+            // A callback that is dropped without a call, as when the device goes away, is a failure.
+            if let Err(error) = rx.recv().await.unwrap_or(Err(BufferAsyncError)) {
+                if let Err(e) = sender.send((entity, Err(error))) {
+                    error!("Failed to send screenshot failure: {}", e);
+                }
+                return;
+            }
             let data = buffer_slice.get_mapped_range().unwrap();
             // we immediately move the data to CPU memory to avoid holding the mapped view for long
             let mut result = Vec::from(&*data);
@@ -748,7 +768,7 @@ pub(crate) fn collect_screenshots(world: &mut World) {
 
             if let Err(e) = sender.send((
                 entity,
-                Image::new(
+                Ok(Image::new(
                     Extent3d {
                         width,
                         height,
@@ -758,7 +778,7 @@ pub(crate) fn collect_screenshots(world: &mut World) {
                     result,
                     texture_format,
                     RenderAssetUsages::MAIN_WORLD,
-                ),
+                )),
             )) {
                 error!("Failed to send screenshot: {}", e);
             }
