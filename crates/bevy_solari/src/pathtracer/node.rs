@@ -4,6 +4,7 @@ use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
 use bevy_render::{
     camera::ExtractedCamera,
+    diagnostic::RecordDiagnostics as _,
     render_resource::{
         binding_types::{texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
@@ -118,6 +119,9 @@ pub fn pathtracer(
         )),
     );
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+
     let command_encoder = ctx.command_encoder();
 
     if pathtracer_settings.reset {
@@ -127,6 +131,7 @@ pub fn pathtracer(
         );
     }
 
+    let time_span = diagnostics.time_span(command_encoder, "pathtracer");
     let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("pathtracer"),
         timestamp_writes: None,
@@ -135,4 +140,6 @@ pub fn pathtracer(
     pass.set_bind_group(0, scene_bind_group, &[]);
     pass.set_bind_group(1, &bind_group, &[view_uniform_offset.offset]);
     pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+    drop(pass);
+    time_span.end(command_encoder);
 }
