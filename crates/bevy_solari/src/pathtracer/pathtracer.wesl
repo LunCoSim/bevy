@@ -1,5 +1,5 @@
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
-import bevy_pbr::render::utils::{rand_f, rand_vec2f};
+import bevy_pbr::render::utils::{rand_f, rand_u, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
@@ -10,6 +10,12 @@ enable wgpu_ray_query;
 @group(1) @binding(0) var accumulation_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var view_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(2) var<uniform> view: View;
+
+// A shader has no other limit on its loops, and a dispatch that does not end resets the GPU.
+// Roulette ends a path long before: it lives through 256 events with a chance below 0.95^256 = 2e-6.
+const MAX_PATH_EVENTS = 256u;
+// Backs of one-sided surfaces that one camera ray goes through.
+const MAX_PASSED_BACKS = 64u;
 
 struct Lens {
     aperture_radius: f32,
@@ -25,10 +31,12 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let old_color = textureLoad(accumulation_texture, global_id.xy);
 
-    // Setup RNG
-    let pixel_index = global_id.x + global_id.y * u32(view.viewport.z);
+    // Setup RNG. The pixel index is scrambled before the sample number enters. In a plain sum, the
+    // seed of one pixel and sample would be that of another pixel in the next sample, as soon as
+    // the picture has more pixels than the step between samples.
+    var pixel_seed = global_id.x + global_id.y * u32(view.viewport.z);
     let frame_index = u32(old_color.a) * 5782582u;
-    var rng = pixel_index + frame_index;
+    var rng = rand_u(&pixel_seed) ^ frame_index;
 
     // Shoot the first ray from the camera
     let pixel_center = vec2<f32>(global_id.xy) + 0.5;
@@ -59,7 +67,9 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var radiance = vec3(0.0);
     var throughput = vec3(1.0);
     var p_bounce = 0.0;
-    loop {
+    var passed_backs = 0u;
+    // The counter bounds the loop for every input, also for one that is not a number
+    for (var path_event = 0u; path_event < MAX_PATH_EVENTS; path_event++) {
         let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
             var ray_hit = resolve_ray_hit_full(ray);
@@ -72,6 +82,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if from_behind && !ray_hit.double_sided && p_bounce == 0.0 {
                 ray_origin = ray_hit.world_position + ray_hit.face_world_normal * ray_hit.ray_offset;
                 ray_t_min = RAY_T_MIN;
+                passed_backs++;
+                if passed_backs > MAX_PASSED_BACKS { break; }
                 continue;
             }
             // The side the ray arrives at, and the shading normal on that side. Near a silhouette a

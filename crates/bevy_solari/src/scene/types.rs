@@ -21,3 +21,17 @@ use derive_more::derive::From;
 #[reflect(Component, Default, Clone, PartialEq)]
 #[require(MeshMaterial3d<StandardMaterial>, Transform, SyncToRenderWorld)]
 pub struct RaytracingMesh3d(pub Handle<Mesh>);
+
+/// Marks a [`PointLight`](bevy_light::PointLight), [`SpotLight`](bevy_light::SpotLight) or
+/// [`RectLight`](bevy_light::RectLight) as part of the raytraced scene.
+///
+/// The [`Pathtracer`](crate::pathtracer::Pathtracer) samples the light with the photometry of the
+/// rasterizer, including `range`. Visible or not, the light is traced while it has this component.
+/// It always casts shadows, whatever `shadow_maps_enabled` says; geometry nearer to its centre than
+/// `shadow_map_near_z` casts none. An entity holds one of the three lights.
+///
+/// Light textures are not supported, and neither are these lights in the realtime lighting.
+/// Directional lights need no marker.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq, Eq)]
+#[reflect(Component, Default, Clone, PartialEq)]
+pub struct RaytracingLight;

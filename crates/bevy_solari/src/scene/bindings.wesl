@@ -66,14 +66,32 @@ struct LightSource {
     id: u32,
 }
 
+// An even kind is an emissive mesh. The other kinds are odd.
 const LIGHT_SOURCE_KIND_EMISSIVE_MESH = 0u;
 const LIGHT_SOURCE_KIND_DIRECTIONAL = 1u;
+const LIGHT_SOURCE_KIND_LOCAL_SPHERE = 3u; // point and spot lights
+const LIGHT_SOURCE_KIND_LOCAL_RECT = 5u;
+const LIGHT_SOURCE_KIND_NONE = 7u; // the one element of a scene without lights
 
 struct DirectionalLight {
     direction_to_light: vec3<f32>,
     cos_theta_max: f32,
     luminance: vec3<f32>,
     inverse_pdf: f32,
+}
+
+/// A point, spot or rectangle light: `GpuLocalLight` in `binder/lights.rs`.
+struct LocalLight {
+    position: vec3<f32>,
+    radius: f32,
+    intensity: vec3<f32>, // cd for a point or spot light, cd/m2 for a rectangle
+    inverse_square_range: f32,
+    direction: vec3<f32>,
+    spot_scale: f32,
+    half_x: vec3<f32>,
+    spot_offset: f32,
+    half_y: vec3<f32>,
+    shadow_near: f32,
 }
 
 struct EnvironmentMapLight {
@@ -102,6 +120,7 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(16) var environment_map: texture_cube<f32>;
 @group(0) @binding(17) var environment_map_sampler: sampler;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
+@group(0) @binding(19) var<storage> local_lights: array<LocalLight>;
 
 const RAY_T_MIN = 0.001f;
 // Farther than the Moon is from the Earth: a scene's far bodies are geometry like its near ones.

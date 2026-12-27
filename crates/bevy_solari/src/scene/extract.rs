@@ -1,7 +1,8 @@
-use super::{RaytracingMesh3d, RaytracingSceneBindings};
+use super::{binder::GpuLocalLight, RaytracingLight, RaytracingMesh3d, RaytracingSceneBindings};
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
 use bevy_camera::Camera;
 use bevy_ecs::{
+    entity::Entity,
     lifecycle::RemovedComponents,
     message::MessageReader,
     query::{Added, Changed, Or, With},
@@ -9,7 +10,9 @@ use bevy_ecs::{
     system::{Commands, Query, Res, ResMut},
 };
 use bevy_image::Image;
-use bevy_light::{EnvironmentMapLight, GeneratedEnvironmentMapLight};
+use bevy_light::{
+    EnvironmentMapLight, GeneratedEnvironmentMapLight, PointLight, RectLight, SpotLight,
+};
 use bevy_math::Quat;
 use bevy_pbr::{MeshMaterial3d, PreviousGlobalTransform, StandardMaterial};
 use bevy_platform::collections::HashMap;
@@ -149,6 +152,48 @@ pub fn extract_raytracing_material_assets(
                 render_materials.removed.push(*id);
             }
             AssetEvent::Unused { .. } | AssetEvent::LoadedWithDependencies { .. } => {}
+        }
+    }
+}
+
+/// The point, spot and rectangle lights of the raytraced scene, by main world entity.
+#[derive(Resource, Default)]
+pub struct ExtractedLocalLights(pub Vec<(Entity, GpuLocalLight)>);
+
+/// Collects the lights marked with [`RaytracingLight`].
+///
+/// They are read from the main world, because the rasterizer extracts only the lights whose range
+/// reaches the view. A ray can reach any light: a mirror shows what a lamp behind the camera
+/// lights.
+pub fn extract_raytracing_local_lights(
+    main_lights: Extract<
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                Option<&PointLight>,
+                Option<&SpotLight>,
+                Option<&RectLight>,
+            ),
+            With<RaytracingLight>,
+        >,
+    >,
+    mut local_lights: ResMut<ExtractedLocalLights>,
+) {
+    local_lights.0.clear();
+    for (entity, transform, point, spot, rect) in &main_lights {
+        // A spot light wins over a point light on the same entity, as in the rasterizer
+        let light = if let Some(spot) = spot {
+            (spot.intensity > 0.0).then(|| GpuLocalLight::spot(spot, transform))
+        } else if let Some(point) = point {
+            (point.intensity > 0.0).then(|| GpuLocalLight::point(point, transform))
+        } else if let Some(rect) = rect {
+            (rect.intensity > 0.0).then(|| GpuLocalLight::rect(rect, transform))
+        } else {
+            None
+        };
+        if let Some(light) = light {
+            local_lights.0.push((entity, light));
         }
     }
 }

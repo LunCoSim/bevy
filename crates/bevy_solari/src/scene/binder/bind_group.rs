@@ -1,6 +1,6 @@
 use super::{
     allocator::RetainedBindingArray, lights::GpuLightSource, RaytracingSceneBindings,
-    TlasInstanceSetupPipeline,
+    RaytracingSceneNeedsPreviousFrameData, TlasInstanceSetupPipeline,
 };
 use crate::scene::extract::ExtractedEnvironmentMapLight;
 use bevy_ecs::system::{Res, ResMut};
@@ -23,7 +23,7 @@ use tracing::info_span;
 pub struct BindGroupCacheState {
     cached: [Option<BindGroup>; 2],
     pub invalid: bool,
-    last_buffer_ids: [Option<BufferId>; 10],
+    last_buffer_ids: [Option<BufferId>; 11],
     last_light_count: u32,
     last_dfg_ids: Option<(TextureViewId, SamplerId)>,
     last_environment_map_light_id: Option<TextureViewId>,
@@ -43,7 +43,7 @@ impl BindGroupCacheState {
         Self {
             cached: [None, None],
             invalid: true,
-            last_buffer_ids: [None; 10],
+            last_buffer_ids: [None; 11],
             last_light_count: 0,
             last_dfg_ids: None,
             last_environment_map_light_id: None,
@@ -64,7 +64,7 @@ fn buffer_bindings<'a>(
 
 impl RaytracingSceneBindings {
     /// Each sparse buffer's GPU buffer id, or `None` where it has not been created yet.
-    fn buffer_ids(&self) -> [Option<BufferId>; 10] {
+    fn buffer_ids(&self) -> [Option<BufferId>; 11] {
         [
             self.assets.materials.buffer().map(Buffer::id),
             self.instances.transforms.buffer().map(Buffer::id),
@@ -77,6 +77,7 @@ impl RaytracingSceneBindings {
             self.instances.blas_refs.buffer().map(Buffer::id),
             self.lights.sources.buffer().map(Buffer::id),
             self.lights.directional_lights.buffer().map(Buffer::id),
+            self.lights.local_lights.buffer().map(Buffer::id),
             self.lights
                 .previous_frame_id_translations
                 .buffer()
@@ -161,11 +162,12 @@ impl RaytracingSceneBindings {
             samplers.push(fallback_texture.d2.sampler.deref());
         }
 
+        // A scene without lights binds the one element that says so
         let light_sources = BufferBinding {
             buffer: self.lights.sources.buffer().unwrap(),
             offset: 0,
             size: BufferSize::new(
-                self.lights.index.len() as u64 * size_of::<GpuLightSource>() as u64,
+                self.lights.index.len().max(1) as u64 * size_of::<GpuLightSource>() as u64,
             ),
         };
 
@@ -205,6 +207,12 @@ impl RaytracingSceneBindings {
             .buffer()
             .unwrap()
             .as_entire_buffer_binding();
+        let local_lights = self
+            .lights
+            .local_lights
+            .buffer()
+            .unwrap()
+            .as_entire_buffer_binding();
         let translations = self
             .lights
             .previous_frame_id_translations
@@ -241,6 +249,7 @@ impl RaytracingSceneBindings {
                 environment_map_light,
                 &self.environment_map_light_sampler,
                 &self.environment_map_light_buffer,
+                local_lights,
             )),
         )
     }
@@ -283,6 +292,7 @@ pub fn prepare_raytracing_scene_bind_group(
     fallback_texture: Res<FallbackImage>,
     dfg_lut: Res<DfgLut>,
     extracted_environment_map_light: Res<ExtractedEnvironmentMapLight>,
+    needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
@@ -311,7 +321,12 @@ pub fn prepare_raytracing_scene_bind_group(
     );
     bindings.bind_group = None;
 
-    if bindings.instances.live_count == 0 || bindings.lights.index.is_empty() {
+    if bindings.instances.live_count == 0 {
+        return;
+    }
+    // Realtime lighting packs light ids into its reservoirs and has no id for "no light". The path
+    // tracer needs none: a scene without lights is still lit by its environment map.
+    if needs_previous_frame_data.is_some() && bindings.lights.index.is_empty() {
         return;
     }
     if bindings.tlas.structures[bindings.tlas.current_index].is_none() {
@@ -432,6 +447,9 @@ fn prepare_sparse_uploads(
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     lights
         .directional_lights
+        .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
+    lights
+        .local_lights
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     lights
         .previous_frame_id_translations

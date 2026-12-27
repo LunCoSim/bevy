@@ -12,10 +12,15 @@ use self::bind_group::{BindGroupCacheState, GpuEnvironmentMapLight};
 use self::instances::{
     ChangedInstanceFilter, InstanceInputs, InstanceQueryData, InstanceState, MAX_MESH_SLAB_COUNT,
 };
+pub use self::lights::GpuLocalLight;
 use self::lights::LightState;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
-use super::{blas::BlasManager, extract::StandardMaterialAssets, RaytracingMesh3d};
+use super::{
+    blas::BlasManager,
+    extract::{ExtractedLocalLights, StandardMaterialAssets},
+    RaytracingMesh3d,
+};
 use bevy_ecs::{
     entity::Entity,
     lifecycle::RemovedComponents,
@@ -31,7 +36,8 @@ use bevy_render::{
     renderer::{RenderDevice, RenderQueue},
     texture::GpuImage,
 };
-use tracing::info_span;
+use bevy_utils::once;
+use tracing::{info_span, warn};
 
 /// Insert this resource into the render world to make the raytracing scene retain the previous
 /// frame's TLAS and the light id translation table that maps into it.
@@ -91,6 +97,7 @@ impl FromWorld for RaytracingSceneBindings {
                     texture_cube(TextureSampleType::Float { filterable: true }),
                     sampler(SamplerBindingType::Filtering),
                     storage_buffer_read_only_sized(false, None),
+                    storage_buffer_read_only_sized(false, None),
                 ),
             ),
         );
@@ -129,6 +136,7 @@ pub fn prepare_raytracing_scene_resources(
     changed_instances: Query<Entity, ChangedInstanceFilter>,
     mut removed_instances: RemovedComponents<RaytracingMesh3d>,
     directional_lights: Query<(Entity, &ExtractedDirectionalLight)>,
+    local_lights: Res<ExtractedLocalLights>,
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     mesh_allocator: Res<MeshAllocator>,
     blas_manager: Res<BlasManager>,
@@ -175,7 +183,16 @@ pub fn prepare_raytracing_scene_resources(
     );
 
     // Update the light set, now that emissive instances are resolved
-    bindings.lights.update(&directional_lights);
+    let mut local_lights = local_lights.0.as_slice();
+    if needs_previous_frame_data && !local_lights.is_empty() {
+        // The realtime passes share the light array and cannot pack these kinds
+        once!(warn!(
+            "Solari's realtime lighting does not support point, spot or rectangle lights. They \
+             are left out of the raytraced scene while a view uses it."
+        ));
+        local_lights = &[];
+    }
+    bindings.lights.update(&directional_lights, local_lights);
 
     // Upload the above writes
     write_sparse_buffers(bindings, &render_device, &render_queue);
@@ -229,6 +246,8 @@ fn write_sparse_buffers(
     lights.sources.write_buffers(device, queue);
     lights.directional_lights.grow(1);
     lights.directional_lights.write_buffers(device, queue);
+    lights.local_lights.grow(1);
+    lights.local_lights.write_buffers(device, queue);
     lights.previous_frame_id_translations.grow(1);
     lights
         .previous_frame_id_translations
