@@ -1,6 +1,7 @@
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::maths::{PI, PI_2, orthonormalize};
 import package::scene::bindings::{media, light_sources, RAY_T_MAX, Medium, MediumSample, MAX_MEDIA, MEDIUM_KIND_EVEN, MEDIUM_SHAPE_SPHERE, MEDIUM_SHAPE_CYLINDER};
+import package::scene::air::{has_air, air_transmittance};
 import package::scene::media_fields::{medium_field, medium_majorant};
 
 enable wgpu_ray_query;
@@ -107,12 +108,16 @@ fn sample_media(origin: vec3<f32>, direction: vec3<f32>, end: f32, direction_pdf
         if i >= media.count { break; }
         let inside = vec2(intervals[i].x, min(intervals[i].y, segment.distance));
         if !(inside.y > inside.x) { continue; }
-        let weight = gathered_emission_weight(i, origin, direction, direction_pdf);
+        var emission: vec3<f32>;
         if media.items[i].kind == MEDIUM_KIND_EVEN {
-            segment.emission += weight * media.items[i].emission * (inside.y - inside.x);
+            emission = media.items[i].emission * (inside.y - inside.x);
         } else {
-            segment.emission += weight * field_emission(field_ray(i, origin, direction, inside), emission_points, rng);
+            emission = field_emission(field_ray(i, origin, direction, inside), emission_points, rng);
         }
+        if !any(emission > vec3(0.0)) { continue; }
+        // The bound is small for the air, so its near side stands for all of it
+        if has_air() { emission *= air_transmittance(origin, direction, inside.x); }
+        segment.emission += gathered_emission_weight(i, origin, direction, direction_pdf) * emission;
     }
     return segment;
 }
@@ -172,7 +177,15 @@ fn medium_light_radiance(i: u32, origin: vec3<f32>, direction: vec3<f32>, interv
         emission = evaluate_field(field_ray(i, origin, direction, interval), travelled).emission;
     }
     if !any(emission > vec3(0.0)) { return vec3(0.0); }
-    return emission * chord * media_transmittance(origin, direction, interval.x + travelled, rng);
+    return emission * chord * transmittance(origin, direction, interval.x + travelled, rng);
+}
+
+/// The part of the light that the media and the air let through over `distance` metres from `origin`.
+fn transmittance(origin: vec3<f32>, direction: vec3<f32>, distance: f32, rng: ptr<function, u32>) -> vec3<f32> {
+    var passed = vec3(1.0);
+    if media.count > 0u { passed *= media_transmittance(origin, direction, distance, rng); }
+    if has_air() { passed *= air_transmittance(origin, direction, distance); }
+    return passed;
 }
 
 /// The part of the light that all media let through over `distance` metres from `origin`. Exact for

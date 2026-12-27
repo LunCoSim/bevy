@@ -1,3 +1,4 @@
+mod air;
 mod allocator;
 mod assets;
 mod bind_group;
@@ -7,6 +8,7 @@ mod media;
 mod tlas;
 mod tlas_build;
 
+use self::air::GpuAir;
 use self::assets::{AssetState, MAX_TEXTURE_COUNT};
 pub use self::bind_group::prepare_raytracing_scene_bind_group;
 use self::bind_group::{BindGroupCacheState, GpuEnvironmentMapLight};
@@ -22,6 +24,7 @@ pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
 use super::{
     blas::BlasManager,
     extract::{ExtractedLocalLights, ExtractedMedia, StandardMaterialAssets},
+    types::{RaytracingAir, RaytracingAirTables},
     RaytracingMesh3d, RaytracingOrder, UnresolvedInstance,
 };
 use bevy_ecs::{
@@ -31,6 +34,7 @@ use bevy_ecs::{
     system::{Query, Res, ResMut},
     world::{FromWorld, World},
 };
+use bevy_math::Vec4;
 use bevy_pbr::ExtractedDirectionalLight;
 use bevy_render::{
     mesh::allocator::MeshAllocator,
@@ -40,6 +44,7 @@ use bevy_render::{
     texture::GpuImage,
 };
 use bevy_utils::once;
+use std::sync::Arc;
 use tracing::{info_span, warn};
 
 /// Insert this resource into the render world to make the raytracing scene retain the previous
@@ -63,6 +68,11 @@ pub struct RaytracingSceneBindings {
     environment_map_light_buffer: StorageBuffer<GpuEnvironmentMapLight>,
     media_buffer: StorageBuffer<GpuMedia>,
     medium_parameters_buffer: StorageBuffer<GpuMediumParameters>,
+    air_buffer: StorageBuffer<GpuAir>,
+    /// One vector until a scene has air.
+    air_tables_buffer: StorageBuffer<Vec<Vec4>>,
+    /// The tables in `air_tables_buffer`.
+    air_tables: Option<Arc<RaytracingAirTables>>,
 }
 
 impl RaytracingSceneBindings {
@@ -120,6 +130,8 @@ impl FromWorld for RaytracingSceneBindings {
                     storage_buffer_read_only::<GpuMedia>(false),
                     storage_buffer_read_only::<GpuMediumParameters>(false),
                     storage_buffer_read_only_sized(false, None),
+                    storage_buffer_read_only::<GpuAir>(false),
+                    storage_buffer_read_only_sized(false, None),
                 ),
             ),
         );
@@ -144,6 +156,12 @@ impl FromWorld for RaytracingSceneBindings {
         let mut medium_parameters_buffer = StorageBuffer::<GpuMediumParameters>::default();
         medium_parameters_buffer.set_label(Some("solari_medium_parameters"));
 
+        let mut air_buffer = StorageBuffer::<GpuAir>::default();
+        air_buffer.set_label(Some("solari_air"));
+
+        let mut air_tables_buffer = StorageBuffer::from(vec![Vec4::ZERO]);
+        air_tables_buffer.set_label(Some("solari_air_tables"));
+
         Self {
             bind_group: None,
             bind_group_layout,
@@ -156,6 +174,9 @@ impl FromWorld for RaytracingSceneBindings {
             environment_map_light_buffer,
             media_buffer,
             medium_parameters_buffer,
+            air_buffer,
+            air_tables_buffer,
+            air_tables: None,
         }
     }
 }
@@ -166,10 +187,11 @@ pub fn prepare_raytracing_scene_resources(
     changed_instances: Query<Entity, ChangedInstanceFilter>,
     mut removed_instances: RemovedComponents<RaytracingMesh3d>,
     directional_lights: Query<(Entity, &ExtractedDirectionalLight)>,
-    (local_lights, light_order, media): (
+    (local_lights, light_order, media, air): (
         Res<ExtractedLocalLights>,
         Query<&RaytracingOrder>,
         Res<ExtractedMedia>,
+        Option<Res<RaytracingAir>>,
     ),
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     mesh_allocator: Res<MeshAllocator>,
@@ -254,6 +276,30 @@ pub fn prepare_raytracing_scene_resources(
     bindings
         .medium_parameters_buffer
         .write_buffer(&render_device, &render_queue);
+
+    let air = air.as_deref();
+    bindings
+        .air_buffer
+        .set(air.map(GpuAir::new).unwrap_or_default());
+    bindings
+        .air_buffer
+        .write_buffer(&render_device, &render_queue);
+    // The tables are large and seldom change. They stay on the GPU for the next scene with air
+    let new_tables = air.map(|air| &air.tables).filter(|tables| {
+        !bindings
+            .air_tables
+            .as_ref()
+            .is_some_and(|written| Arc::ptr_eq(written, tables))
+    });
+    if let Some(tables) = new_tables {
+        bindings.air_tables_buffer.set(tables.rows.clone());
+        bindings.air_tables = Some(tables.clone());
+    }
+    if new_tables.is_some() || bindings.air_tables_buffer.buffer().is_none() {
+        bindings
+            .air_tables_buffer
+            .write_buffer(&render_device, &render_queue);
+    }
 
     // Upload the above writes
     write_sparse_buffers(bindings, &render_device, &render_queue);

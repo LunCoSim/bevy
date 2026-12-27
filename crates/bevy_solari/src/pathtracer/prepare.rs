@@ -17,6 +17,10 @@ use bevy_render::{
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Component)]
 pub struct PathtracerAccumulationTexture(pub CachedTexture);
@@ -87,15 +91,29 @@ pub struct PathtracerOverruns {
     pub media: [MediumOverruns; MAX_RAYTRACING_MEDIA],
 }
 
-/// The GPU buffer that holds the [`PathtracerOverruns`] of a view, in the render world.
+/// The state of a view's picture in the render world, with the GPU buffer that holds its
+/// [`PathtracerOverruns`].
 #[derive(Component, Clone)]
 pub struct PathtracerStatus {
     buffer: Buffer,
+    /// The next frame that is traced starts a new average.
+    awaits_reset: Arc<AtomicBool>,
 }
 
 impl PathtracerStatus {
     pub(super) fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    /// Notes the wish of this frame for a new average. It holds until a frame is traced, because one
+    /// that lacks a pipeline or the scene is not.
+    pub(super) fn request_reset(&self, reset: bool) {
+        self.awaits_reset.fetch_or(reset, Ordering::Relaxed);
+    }
+
+    /// Whether the frame that is now traced starts a new average.
+    pub(super) fn take_reset(&self) -> bool {
+        self.awaits_reset.swap(false, Ordering::Relaxed)
     }
 
     /// Reads the counts back, after all the work submitted so far.
@@ -146,7 +164,10 @@ pub fn prepare_pathtracer_status(
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        commands.entity(entity).insert(PathtracerStatus { buffer });
+        commands.entity(entity).insert(PathtracerStatus {
+            buffer,
+            awaits_reset: Arc::new(AtomicBool::new(true)),
+        });
     }
 }
 

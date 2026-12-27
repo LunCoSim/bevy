@@ -23,7 +23,7 @@ use tracing::info_span;
 pub struct BindGroupCacheState {
     cached: [Option<BindGroup>; 2],
     pub invalid: bool,
-    last_buffer_ids: [Option<BufferId>; 14],
+    last_buffer_ids: [Option<BufferId>; 16],
     last_light_count: u32,
     last_dfg_ids: Option<(TextureViewId, SamplerId)>,
     last_environment_map_light_id: Option<TextureViewId>,
@@ -43,7 +43,7 @@ impl BindGroupCacheState {
         Self {
             cached: [None, None],
             invalid: true,
-            last_buffer_ids: [None; 14],
+            last_buffer_ids: [None; 16],
             last_light_count: 0,
             last_dfg_ids: None,
             last_environment_map_light_id: None,
@@ -69,7 +69,7 @@ fn buffer_bindings<'a>(
 
 impl RaytracingSceneBindings {
     /// Each sparse buffer's GPU buffer id, or `None` where it has not been created yet.
-    fn buffer_ids(&self) -> [Option<BufferId>; 14] {
+    fn buffer_ids(&self) -> [Option<BufferId>; 16] {
         [
             self.assets.materials.buffer().map(Buffer::id),
             self.instances.transforms.buffer().map(Buffer::id),
@@ -91,6 +91,8 @@ impl RaytracingSceneBindings {
             self.environment_map_light_buffer.buffer().map(Buffer::id),
             self.media_buffer.buffer().map(Buffer::id),
             self.medium_parameters_buffer.buffer().map(Buffer::id),
+            self.air_buffer.buffer().map(Buffer::id),
+            self.air_tables_buffer.buffer().map(Buffer::id),
         ]
     }
 
@@ -267,6 +269,8 @@ impl RaytracingSceneBindings {
                 &self.media_buffer,
                 &self.medium_parameters_buffer,
                 surfaces,
+                &self.air_buffer,
+                &self.air_tables_buffer,
             )),
         )
     }

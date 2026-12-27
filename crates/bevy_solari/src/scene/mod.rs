@@ -9,7 +9,7 @@ pub use binder::prepare_raytracing_scene_resources;
 pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData};
 pub use extract::ExtractedMedia;
 pub use types::{
-    RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
+    RaytracingAir, RaytracingAirTables, RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
     RaytracingMesh3d, RaytracingOrder, RaytracingSurface, UnresolvedInstance, MAX_MEDIUM_ASYMMETRY,
     MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS, SURFACE_PARAMETER_VECTORS,
 };
@@ -62,6 +62,7 @@ impl Plugin for RaytracingScenePlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "brdf.wesl");
         load_shader_library!(app, "bindings.wesl");
+        load_shader_library!(app, "air.wesl");
         load_shader_library!(app, "media_fields.wesl");
         load_shader_library!(app, "media.wesl");
         load_shader_library!(app, "surface_functions.wesl");

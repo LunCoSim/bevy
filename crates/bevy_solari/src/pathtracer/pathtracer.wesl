@@ -3,9 +3,10 @@ import bevy_pbr::render::utils::{rand_f, rand_u, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
-import package::scene::media::{sample_media, phase_function, sample_phase_function, field_evaluations_spent, medium_problems, NO_MEDIUM, CAMERA_EMISSION_POINTS, BOUNCE_EMISSION_POINTS, PROBLEM_TRACKING_STEPS, PROBLEM_ABOVE_MAJORANT, PROBLEM_INVALID_SAMPLE, PROBLEM_TOO_THICK};
-import package::scene::surfaces::{trace_to_surface, resolve_surface, surface_with_wrong_value, cut_outs_spent};
-import package::scene::bindings::{media, MAX_MEDIA, SURFACE_NONE, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::air::{has_air, sample_air};
+import package::scene::media::{sample_media, media_transmittance, phase_function, sample_phase_function, field_evaluations_spent, medium_problems, NO_MEDIUM, CAMERA_EMISSION_POINTS, BOUNCE_EMISSION_POINTS, PROBLEM_TRACKING_STEPS, PROBLEM_ABOVE_MAJORANT, PROBLEM_INVALID_SAMPLE, PROBLEM_TOO_THICK};
+import package::scene::surfaces::{is_blocked, trace_to_surface, resolve_surface, surface_with_wrong_value, cut_outs_spent};
+import package::scene::bindings::{air, media, MAX_MEDIA, SURFACE_NONE, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 
 enable wgpu_ray_query;
 
@@ -89,6 +90,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var throughput = vec3(1.0);
     var p_bounce = 0.0;
     var passed_backs = 0u;
+    // Metres that this ray went through the backs of surfaces before `ray_origin`
+    var gone_before = 0.0;
     // The counter bounds the loop for every input, also for one that is not a number
     for (var path_event = 0u; path_event < MAX_PATH_EVENTS; path_event++) {
         let ray = trace_to_surface(ray_origin, ray_direction, ray_t_min, RAY_T_MAX);
@@ -101,6 +104,10 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if field_evaluations_spent() { break; }
 
             if segment.medium != NO_MEDIUM {
+                if has_air() {
+                    radiance += go_through_air(ray_origin - gone_before * ray_direction, ray_direction, gone_before + segment.distance, &throughput, &rng);
+                    gone_before = 0.0;
+                }
                 ray_origin += ray_direction * segment.distance;
                 throughput *= segment.albedo;
 
@@ -137,6 +144,7 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if from_behind && !ray_hit.double_sided && p_bounce == 0.0 {
                 ray_origin = ray_hit.world_position + ray_hit.face_world_normal * ray_hit.ray_offset;
                 ray_t_min = RAY_T_MIN;
+                gone_before += ray.t;
                 passed_backs++;
                 if passed_backs > MAX_PASSED_BACKS {
                     atomicAdd(&status.passed_backs, 1u);
@@ -144,6 +152,13 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 }
                 continue;
             }
+            // Only here is it known that the ray ends. One that leaves the scene has the light of the
+            // air from the environment map
+            if has_air() {
+                radiance += go_through_air(ray_origin - gone_before * ray_direction, ray_direction, gone_before + ray.t, &throughput, &rng);
+                gone_before = 0.0;
+            }
+
             // The side the ray arrives at, and the shading normal on that side. Near a silhouette a
             // smooth normal may still lean away from the ray; that is not the other side.
             let near_side = select(ray_hit.face_world_normal, -ray_hit.face_world_normal, from_behind);
@@ -219,6 +234,24 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let new_color = mix(old_color.rgb, radiance, 1.0 / (old_color.a + 1.0));
     textureStore(accumulation_texture, global_id.xy, vec4(new_color, old_color.a + 1.0));
     textureStore(view_output, global_id.xy, vec4(new_color, 1.0));
+}
+
+/// The light that the air adds to a ray over the `distance` metres to where it ends, and dims what comes
+/// from there. Surfaces and media throw their shadows into the air.
+fn go_through_air(origin: vec3<f32>, direction: vec3<f32>, distance: f32, throughput: ptr<function, vec3<f32>>, rng: ptr<function, u32>) -> vec3<f32> {
+    let segment = sample_air(origin, direction, distance, rng);
+    var light = segment.scattered;
+    if any(segment.sunlit > vec3(0.0)) {
+        let lit = origin + segment.sunlit_distance * direction;
+        if !is_blocked(lit, air.to_sun, RAY_T_MIN, RAY_T_MAX) {
+            var sunlit = segment.sunlit;
+            if media.count > 0u { sunlit *= media_transmittance(lit, air.to_sun, RAY_T_MAX, rng); }
+            light += sunlit;
+        }
+    }
+    light *= *throughput;
+    *throughput *= segment.transmittance;
+    return light;
 }
 
 /// Adds what this path met in the media to the status, once for each kind of problem.

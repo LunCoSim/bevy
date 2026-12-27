@@ -96,6 +96,7 @@ pub fn pathtracer(
         view_target,
         view_uniform_offset,
     ) = view.into_inner();
+    status.request_reset(pathtracer_settings.reset);
 
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
         return;
@@ -136,7 +137,7 @@ pub fn pathtracer(
 
     let command_encoder = ctx.command_encoder();
 
-    if pathtracer_settings.reset {
+    if status.take_reset() {
         command_encoder.clear_texture(
             &accumulation_texture.0.texture,
             &ImageSubresourceRange::default(),

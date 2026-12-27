@@ -174,6 +174,10 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 /// bits, because a block may hold integers.
 @group(0) @binding(21) var<storage> medium_parameters: array<array<vec4<u32>, 32>, MAX_MEDIA>;
 @group(0) @binding(22) var<storage> surfaces: array<Surface>;
+@group(0) @binding(23) var<storage> air: Air;
+/// The rows of the table of transmittance and then those of multiple scattering. The fourth number
+/// is not used.
+@group(0) @binding(24) var<storage> air_tables: array<vec4<f32>>;
 
 const MAX_MEDIA = 32u;
 const MEDIUM_SHAPE_SPHERE = 0u;
@@ -218,6 +222,35 @@ struct MediumSample {
 struct Media {
     count: u32,
     items: array<Medium, MAX_MEDIA>,
+}
+
+/// The air of a planet: `GpuAir` in `binder/air.rs`. Lengths are in metres and coefficients in 1/m at
+/// the datum, where the densities are 1. `air.wesl` has the model.
+struct Air {
+    /// A point of the world, its height above the datum, and the vertical there
+    eye: vec3<f32>,
+    eye_height: f32,
+    up: vec3<f32>,
+    ground_radius: f32,
+    to_sun: vec3<f32>,
+    /// Where the air ends. Zero in a scene without air
+    top_height: f32,
+    /// Outside the air, in lux
+    solar_illuminance: vec3<f32>,
+    /// Radians
+    sun_angular_radius: f32,
+    gas_scattering: vec3<f32>,
+    gas_scale_height: f32,
+    aerosol_extinction: vec3<f32>,
+    aerosol_scale_height: f32,
+    aerosol_scattering: vec3<f32>,
+    aerosol_asymmetry: f32,
+    ozone_absorption: vec3<f32>,
+    ozone_center: f32,
+    ozone_half_width: f32,
+    /// Columns and rows
+    transmittance_size: vec2<u32>,
+    multiple_size: vec2<u32>,
 }
 
 const RAY_T_MIN = 0.001f;
