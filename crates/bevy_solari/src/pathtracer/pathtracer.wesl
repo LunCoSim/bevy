@@ -3,8 +3,8 @@ import bevy_pbr::render::utils::{rand_f, rand_u, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
-import package::scene::media::{sample_media, phase_function, sample_phase_function, NO_MEDIUM};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, media, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::media::{sample_media, phase_function, sample_phase_function, field_evaluations_spent, medium_problems, NO_MEDIUM, CAMERA_EMISSION_POINTS, BOUNCE_EMISSION_POINTS, PROBLEM_TRACKING_STEPS, PROBLEM_ABOVE_MAJORANT, PROBLEM_INVALID_SAMPLE, PROBLEM_TOO_THICK};
+import package::scene::bindings::{trace_ray, resolve_ray_hit_full, media, MAX_MEDIA, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 
 enable wgpu_ray_query;
 
@@ -24,9 +24,19 @@ struct Lens {
 }
 @group(1) @binding(3) var<uniform> lens: Lens;
 
+/// The paths that met a problem in one medium. `MediumOverruns` in `prepare.rs`.
+struct MediumStatus {
+    tracking_steps: atomic<u32>,
+    above_majorant: atomic<u32>,
+    invalid_samples: atomic<u32>,
+    too_thick: atomic<u32>,
+}
+
 /// What the paths since the last reset could not finish. `PathtracerOverruns` in `prepare.rs`.
 struct Status {
     passed_backs: atomic<u32>,
+    field_evaluations: atomic<u32>,
+    media: array<MediumStatus, MAX_MEDIA>,
 }
 @group(1) @binding(4) var<storage, read_write> status: Status;
 
@@ -81,17 +91,18 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         if media.count > 0u {
             let surface_distance = select(RAY_T_MAX, ray.t, ray.kind != RAY_QUERY_INTERSECTION_NONE);
-            let segment = sample_media(ray_origin, ray_direction, surface_distance, &rng);
+            let emission_points = select(BOUNCE_EMISSION_POINTS, CAMERA_EMISSION_POINTS, p_bounce == 0.0);
+            let segment = sample_media(ray_origin, ray_direction, surface_distance, emission_points, &rng);
             // No other technique samples this light, so it has the full weight
             radiance += throughput * segment.emission;
+            if field_evaluations_spent() { break; }
 
             if segment.medium != NO_MEDIUM {
-                let medium = media.items[segment.medium];
                 ray_origin += ray_direction * segment.distance;
-                throughput *= medium.albedo;
+                throughput *= segment.albedo;
 
                 let direct_lighting = sample_random_light(ray_origin, ray_direction, &rng);
-                let phase = phase_function(medium.asymmetry, dot(ray_direction, direct_lighting.wi));
+                let phase = phase_function(segment.asymmetry, dot(ray_direction, direct_lighting.wi));
                 var mis_weight = 1.0;
                 if direct_lighting.brdf_rays_can_hit {
                     mis_weight = power_heuristic(1.0 / direct_lighting.inverse_solid_angle_pdf, phase);
@@ -99,8 +110,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 radiance += mis_weight * throughput * direct_lighting.radiance * direct_lighting.inverse_pdf * phase;
 
                 // The phase function is sampled exactly, so the throughput keeps its value
-                let next_direction = sample_phase_function(medium.asymmetry, ray_direction, &rng);
-                p_bounce = phase_function(medium.asymmetry, dot(ray_direction, next_direction));
+                let next_direction = sample_phase_function(segment.asymmetry, ray_direction, &rng);
+                p_bounce = phase_function(segment.asymmetry, dot(ray_direction, next_direction));
                 ray_direction = next_direction;
                 // There is no surface here that the ray could meet again
                 ray_t_min = 0.0;
@@ -191,6 +202,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
+    count_medium_problems();
+
     // Camera exposure
     radiance *= view.exposure;
 
@@ -198,4 +211,17 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let new_color = mix(old_color.rgb, radiance, 1.0 / (old_color.a + 1.0));
     textureStore(accumulation_texture, global_id.xy, vec4(new_color, old_color.a + 1.0));
     textureStore(view_output, global_id.xy, vec4(new_color, 1.0));
+}
+
+/// Adds what this path met in the media to the status, once for each kind of problem.
+fn count_medium_problems() {
+    if field_evaluations_spent() { atomicAdd(&status.field_evaluations, 1u); }
+    for (var i = 0u; i < MAX_MEDIA; i++) {
+        let problems = medium_problems[i];
+        if problems == 0u { continue; }
+        if (problems & PROBLEM_TRACKING_STEPS) != 0u { atomicAdd(&status.media[i].tracking_steps, 1u); }
+        if (problems & PROBLEM_ABOVE_MAJORANT) != 0u { atomicAdd(&status.media[i].above_majorant, 1u); }
+        if (problems & PROBLEM_INVALID_SAMPLE) != 0u { atomicAdd(&status.media[i].invalid_samples, 1u); }
+        if (problems & PROBLEM_TOO_THICK) != 0u { atomicAdd(&status.media[i].too_thick, 1u); }
+    }
 }

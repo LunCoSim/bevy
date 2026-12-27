@@ -1,7 +1,7 @@
 use bevy_asset::Handle;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{component::Component, prelude::ReflectComponent, template::FromTemplate};
-use bevy_math::Vec3;
+use bevy_math::{UVec4, Vec3};
 use bevy_mesh::Mesh;
 use bevy_pbr::{MeshMaterial3d, StandardMaterial};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
@@ -50,33 +50,61 @@ pub enum RaytracingMediumShape {
     Cuboid { half_size: Vec3 },
 }
 
-/// A volume that scatters, absorbs and emits light evenly throughout its bound: fog, smoke, a glow.
+/// What fills the bound of a [`RaytracingMedium`].
+#[derive(Clone, Copy, Debug, Reflect, PartialEq)]
+#[reflect(Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A scene holds a few media, and each is copied to the GPU as it is."
+)]
+pub enum RaytracingMediumContent {
+    /// The same everywhere in the bound. Zero extinction and zero emission together are no medium.
+    Even {
+        /// Part of the light that is scattered or absorbed per metre of path, in world space.
+        extinction: f32,
+        /// Part of the extinction that is scattering, for linear red, green and blue. 0 to 1.
+        albedo: Vec3,
+        /// Mean cosine of the scattering angle in the Henyey-Greenstein phase function: 0 scatters
+        /// evenly, positive values forward. Between -[`MAX_MEDIUM_ASYMMETRY`] and that.
+        asymmetry: f32,
+        /// Luminance gained per metre of path, in cd/m2 per metre. Independent of the extinction.
+        emission: Vec3,
+    },
+    /// Read from a shader function that gives these four at each point, and from one that gives the
+    /// majorant, the upper limit of the extinction in the bound.
+    ///
+    /// The application supplies both in the shader at
+    /// [`MEDIUM_FIELDS_SHADER_PATH`](crate::scene::MEDIUM_FIELDS_SHADER_PATH). What they return is
+    /// checked on the GPU: [`PathtracerStatus`](crate::pathtracer::PathtracerStatus).
+    Field {
+        /// The number by which the shader selects the functions. Zero is an even medium.
+        kind: u32,
+        /// `medium_parameters` of the shader, as bits.
+        parameters: [UVec4; MEDIUM_PARAMETER_VECTORS],
+    },
+}
+
+/// A volume that scatters, absorbs and emits light in its bound: fog, smoke, a flame.
 ///
 /// Only the [`Pathtracer`](crate::pathtracer::Pathtracer) sees it. Media may overlap each other and
 /// geometry, and the camera may be inside one. A mesh on the same entity is not needed, and should
 /// have no [`RaytracingMesh3d`], which would make the bound a surface.
 ///
 /// A medium that [`check`](Self::check) refuses is not traced and logs an error, and so is each one
-/// after the first [`MAX_RAYTRACING_MEDIA`]. Zero extinction and zero emission together are no
-/// medium.
+/// after the first [`MAX_RAYTRACING_MEDIA`].
 #[derive(Component, Clone, Copy, Debug, Reflect, PartialEq)]
 #[reflect(Component, Clone, PartialEq)]
 #[require(Transform)]
 pub struct RaytracingMedium {
     pub shape: RaytracingMediumShape,
-    /// Part of the light that is scattered or absorbed per metre of path, in world space.
-    pub extinction: f32,
-    /// Part of the extinction that is scattering, for linear red, green and blue. 0 to 1.
-    pub albedo: Vec3,
-    /// Mean cosine of the scattering angle in the Henyey-Greenstein phase function: 0 scatters
-    /// evenly, positive values forward. Between -[`MAX_MEDIUM_ASYMMETRY`] and that.
-    pub asymmetry: f32,
-    /// Luminance gained per metre of path, in cd/m2 per metre. Independent of the extinction.
-    pub emission: Vec3,
+    pub content: RaytracingMediumContent,
 }
 
+/// The number of four-word vectors in the parameters of a [`RaytracingMediumContent::Field`].
+pub const MEDIUM_PARAMETER_VECTORS: usize = 32;
+
 /// The most media that one raytraced scene holds.
-pub const MAX_RAYTRACING_MEDIA: usize = 16;
+pub const MAX_RAYTRACING_MEDIA: usize = 32;
 
 /// The strongest asymmetry of a [`RaytracingMedium`].
 pub const MAX_MEDIUM_ASYMMETRY: f32 = 0.95;

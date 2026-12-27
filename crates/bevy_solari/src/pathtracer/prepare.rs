@@ -1,4 +1,5 @@
 use super::Pathtracer;
+use crate::scene::MAX_RAYTRACING_MEDIA;
 use bevy_ecs::{
     component::Component,
     entity::Entity,
@@ -9,8 +10,9 @@ use bevy_image::ToExtents;
 use bevy_render::{
     camera::ExtractedCamera,
     render_resource::{
-        Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, MapMode, PollType,
-        ShaderSize, ShaderType, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+        encase::StorageBuffer, Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
+        MapMode, PollType, ShaderSize, ShaderType, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureUsages,
     },
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
@@ -49,6 +51,22 @@ pub fn prepare_pathtracer_accumulation_texture(
     }
 }
 
+/// Counts of the paths since the last reset that met a problem in one medium whose content is a
+/// function. A path counts once for each problem, however often it met it.
+///
+/// `MediumStatus` in `pathtracer.wesl` has the same layout.
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediumOverruns {
+    /// Followed the medium for too many steps.
+    pub tracking_steps: u32,
+    /// Found an extinction above the majorant, so the medium is drawn too thin.
+    pub above_majorant: u32,
+    /// Got a majorant or a sample that is not a number or outside its range.
+    pub invalid_samples: u32,
+    /// Crossed a majorant times a length above 128, which is not traced.
+    pub too_thick: u32,
+}
+
 /// Counts of the paths since the last reset that met a limit of the path tracer, and so lack light.
 ///
 /// `Status` in `pathtracer.wesl` has the same layout.
@@ -56,6 +74,10 @@ pub fn prepare_pathtracer_accumulation_texture(
 pub struct PathtracerOverruns {
     /// Camera rays that ended black behind too many backs of one-sided surfaces.
     pub passed_backs: u32,
+    /// Paths that ended because they asked the functions of the media for too many samples.
+    pub field_evaluations: u32,
+    /// In the order of the traced media: [`ExtractedMedia`](crate::scene::ExtractedMedia).
+    pub media: [MediumOverruns; MAX_RAYTRACING_MEDIA],
 }
 
 /// The GPU buffer that holds the [`PathtracerOverruns`] of a view, in the render world.
@@ -99,10 +121,9 @@ impl PathtracerStatus {
             .slice(..)
             .get_mapped_range()
             .map_err(|error| format!("{error:?}"))?;
-        let word = <[u8; 4]>::try_from(&bytes[..]).map_err(|error| error.to_string())?;
-        Ok(PathtracerOverruns {
-            passed_backs: u32::from_le_bytes(word),
-        })
+        StorageBuffer::new(bytes.to_vec())
+            .create()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -119,5 +140,28 @@ pub fn prepare_pathtracer_status(
             mapped_at_creation: false,
         });
         commands.entity(entity).insert(PathtracerStatus { buffer });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overruns_are_read_in_the_layout_of_the_shader() {
+        assert_eq!(PathtracerOverruns::SHADER_SIZE.get(), 8 + 16 * 32);
+        let bytes: Vec<u8> = (0..130_u32).flat_map(u32::to_le_bytes).collect();
+        let overruns: PathtracerOverruns = StorageBuffer::new(bytes).create().unwrap();
+        assert_eq!(overruns.passed_backs, 0);
+        assert_eq!(overruns.field_evaluations, 1);
+        assert_eq!(
+            overruns.media[31],
+            MediumOverruns {
+                tracking_steps: 126,
+                above_majorant: 127,
+                invalid_samples: 128,
+                too_thick: 129,
+            }
+        );
     }
 }

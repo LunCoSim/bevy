@@ -141,9 +141,9 @@ fn sample_random_light(ray_origin: vec3<f32>, origin_world_normal: vec3<f32>, rn
     var light_contribution = calculate_resolved_light_contribution(sample.resolved_light_sample, ray_origin, origin_world_normal);
     let world_position = sample.resolved_light_sample.world_position;
     light_contribution.radiance *= trace_visibility(ray_origin, world_position);
-    if media.count > 0u {
+    if media.count > 0u && any(light_contribution.radiance > vec3(0.0)) {
         let light_distance = select(RAY_T_MAX, distance(world_position.xyz, ray_origin), world_position.w == 1.0);
-        light_contribution.radiance *= media_transmittance(ray_origin, light_contribution.wi, light_distance);
+        light_contribution.radiance *= media_transmittance(ray_origin, light_contribution.wi, light_distance, rng);
     }
     return light_contribution;
 }
@@ -211,7 +211,7 @@ fn sample_local_sphere(light: LocalLight, light_count: f32, ray_origin: vec3<f32
     }
 
     radiance *= local_light_visibility(ray_origin, wi, min(light_distance, center_distance - light.shadow_near), light);
-    if media.count > 0u { radiance *= media_transmittance(ray_origin, wi, light_distance); }
+    if media.count > 0u && any(radiance > vec3(0.0)) { radiance *= media_transmittance(ray_origin, wi, light_distance, rng); }
     return LightContribution(radiance, inverse_pdf, inverse_pdf, wi, false);
 }
 
@@ -239,7 +239,7 @@ fn sample_local_rect(light: LocalLight, light_count: f32, ray_origin: vec3<f32>,
     }
 
     radiance *= local_light_visibility(ray_origin, wi, light_distance, light);
-    if media.count > 0u { radiance *= media_transmittance(ray_origin, wi, light_distance); }
+    if media.count > 0u && any(radiance > vec3(0.0)) { radiance *= media_transmittance(ray_origin, wi, light_distance, rng); }
     return LightContribution(radiance, inverse_pdf, inverse_pdf * area_to_solid_angle, wi, false);
 }
 

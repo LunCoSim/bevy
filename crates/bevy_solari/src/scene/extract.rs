@@ -1,6 +1,6 @@
 use super::{
     binder::{GpuLocalLight, GpuMedium},
-    types::MAX_RAYTRACING_MEDIA,
+    types::{MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS},
     RaytracingLight, RaytracingMedium, RaytracingMesh3d, RaytracingOrder, RaytracingSceneBindings,
 };
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
@@ -17,7 +17,7 @@ use bevy_image::Image;
 use bevy_light::{
     EnvironmentMapLight, GeneratedEnvironmentMapLight, PointLight, RectLight, SpotLight,
 };
-use bevy_math::Quat;
+use bevy_math::{Quat, UVec4};
 use bevy_pbr::{MeshMaterial3d, PreviousGlobalTransform, StandardMaterial};
 use bevy_platform::collections::HashMap;
 use bevy_render::{sync_world::RenderEntity, Extract};
@@ -226,7 +226,19 @@ pub fn extract_raytracing_order(
 
 /// The media of the raytraced scene, in the order of their [`RaytracingOrder`].
 #[derive(Resource, Default)]
-pub struct ExtractedMedia(pub Vec<GpuMedium>);
+pub struct ExtractedMedia {
+    entities: Vec<Entity>,
+    pub(super) media: Vec<GpuMedium>,
+    pub(super) parameters: Vec<[UVec4; MEDIUM_PARAMETER_VECTORS]>,
+}
+
+impl ExtractedMedia {
+    /// The entities of the main world that the media are on, in the order of
+    /// [`PathtracerOverruns::media`](crate::pathtracer::PathtracerOverruns::media).
+    pub fn entities(&self) -> &[Entity] {
+        &self.entities
+    }
+}
 
 /// Collects the media of the main world.
 pub fn extract_raytracing_media(
@@ -240,7 +252,9 @@ pub fn extract_raytracing_media(
     >,
     mut media: ResMut<ExtractedMedia>,
 ) {
-    media.0.clear();
+    media.entities.clear();
+    media.media.clear();
+    media.parameters.clear();
     let mut sorted: Vec<_> = main_media.iter().collect();
     sorted.sort_by_key(|(_, _, _, order)| (order.is_none(), order.map(|order| &order.0)));
 
@@ -254,14 +268,16 @@ pub fn extract_raytracing_media(
         if medium.is_empty() {
             continue;
         }
-        if media.0.len() == MAX_RAYTRACING_MEDIA {
+        if media.media.len() == MAX_RAYTRACING_MEDIA {
             once!(error!(
                 "The raytraced scene has more than {MAX_RAYTRACING_MEDIA} media. The rest are not \
                  traced."
             ));
             break;
         }
-        media.0.push(GpuMedium::new(medium, transform));
+        media.entities.push(entity);
+        media.media.push(GpuMedium::new(medium, transform));
+        media.parameters.push(medium.content.parameters());
     }
 }
 

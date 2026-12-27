@@ -19,7 +19,7 @@ use bevy_render::{
 use extract::extract_pathtracer;
 use node::{init_pathtracer_pipelines, pathtracer};
 use prepare::{prepare_pathtracer_accumulation_texture, prepare_pathtracer_status};
-pub use prepare::{PathtracerOverruns, PathtracerStatus};
+pub use prepare::{MediumOverruns, PathtracerOverruns, PathtracerStatus};
 use tracing::warn;
 
 /// Non-realtime pathtracing.

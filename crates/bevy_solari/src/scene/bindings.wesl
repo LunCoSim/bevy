@@ -122,13 +122,20 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
 @group(0) @binding(19) var<storage> local_lights: array<LocalLight>;
 @group(0) @binding(20) var<storage> media: Media;
+/// The parameters of the functions in `media_fields.wesl`, one block for each of `media.items`. As
+/// bits, because a block may hold integers.
+@group(0) @binding(21) var<storage> medium_parameters: array<array<vec4<u32>, 32>, MAX_MEDIA>;
 
-const MAX_MEDIA = 16u;
+const MAX_MEDIA = 32u;
 const MEDIUM_SHAPE_SPHERE = 0u;
 const MEDIUM_SHAPE_CYLINDER = 1u;
 const MEDIUM_SHAPE_CUBOID = 2u;
 
-/// An even medium in a bound. `GpuMedium` in `binder/media.rs` has the same layout.
+// A medium with the values of its `Medium`. Every other kind names a function in `media_fields.wesl`.
+const MEDIUM_KIND_EVEN = 0u;
+
+/// A medium in a bound. `GpuMedium` in `binder/media.rs` has the same layout.
+/// Extinction, asymmetry, albedo and emission are those of an even medium.
 struct Medium {
     /// The rows of the matrix from the world to the space in which the bound is the unit sphere,
     /// the cylinder of radius 1 and height -1 to 1 about Y, or the cube from -1 to 1
@@ -141,8 +148,19 @@ struct Medium {
     /// The Henyey-Greenstein g: 0, or at least 0.001 away from it
     asymmetry: f32,
     center: vec3<f32>,
+    kind: u32,
     albedo: vec3<f32>,
     /// cd/m2 per metre of path
+    emission: vec3<f32>,
+    /// Half the size of the bound along its local axes, in local metres
+    half_size: vec3<f32>,
+}
+
+/// A medium at one point. The units are those of `Medium`.
+struct MediumSample {
+    extinction: f32,
+    asymmetry: f32,
+    albedo: vec3<f32>,
     emission: vec3<f32>,
 }
 

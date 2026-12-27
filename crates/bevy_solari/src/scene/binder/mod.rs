@@ -15,7 +15,7 @@ use self::instances::{
 };
 pub use self::lights::GpuLocalLight;
 use self::lights::LightState;
-use self::media::GpuMedia;
+use self::media::{medium_parameters, GpuMedia, GpuMediumParameters};
 pub use self::media::GpuMedium;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
@@ -62,6 +62,7 @@ pub struct RaytracingSceneBindings {
     environment_map_light_sampler: Sampler,
     environment_map_light_buffer: StorageBuffer<GpuEnvironmentMapLight>,
     media_buffer: StorageBuffer<GpuMedia>,
+    medium_parameters_buffer: StorageBuffer<GpuMediumParameters>,
 }
 
 impl RaytracingSceneBindings {
@@ -103,6 +104,7 @@ impl FromWorld for RaytracingSceneBindings {
                     storage_buffer_read_only_sized(false, None),
                     storage_buffer_read_only_sized(false, None),
                     storage_buffer_read_only::<GpuMedia>(false),
+                    storage_buffer_read_only::<GpuMediumParameters>(false),
                 ),
             ),
         );
@@ -124,6 +126,9 @@ impl FromWorld for RaytracingSceneBindings {
         let mut media_buffer = StorageBuffer::<GpuMedia>::default();
         media_buffer.set_label(Some("solari_media"));
 
+        let mut medium_parameters_buffer = StorageBuffer::<GpuMediumParameters>::default();
+        medium_parameters_buffer.set_label(Some("solari_medium_parameters"));
+
         Self {
             bind_group: None,
             bind_group_layout,
@@ -135,6 +140,7 @@ impl FromWorld for RaytracingSceneBindings {
             environment_map_light_sampler,
             environment_map_light_buffer,
             media_buffer,
+            medium_parameters_buffer,
         }
     }
 }
@@ -209,9 +215,15 @@ pub fn prepare_raytracing_scene_resources(
         .lights
         .update(&directional_lights, local_lights, &light_order);
 
-    bindings.media_buffer.set(GpuMedia::new(&media.0));
+    bindings.media_buffer.set(GpuMedia::new(&media.media));
     bindings
         .media_buffer
+        .write_buffer(&render_device, &render_queue);
+    bindings
+        .medium_parameters_buffer
+        .set(medium_parameters(&media.parameters));
+    bindings
+        .medium_parameters_buffer
         .write_buffer(&render_device, &render_queue);
 
     // Upload the above writes

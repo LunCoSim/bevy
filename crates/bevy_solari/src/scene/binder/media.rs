@@ -1,7 +1,8 @@
 use crate::scene::{
-    RaytracingMedium, RaytracingMediumShape, MAX_MEDIUM_ASYMMETRY, MAX_RAYTRACING_MEDIA,
+    RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape, MAX_MEDIUM_ASYMMETRY,
+    MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS,
 };
-use bevy_math::{DMat3, DVec3, Vec3};
+use bevy_math::{DMat3, DVec3, UVec4, Vec3};
 use bevy_render::render_resource::ShaderType;
 use bevy_transform::components::GlobalTransform;
 
@@ -9,6 +10,9 @@ use bevy_transform::components::GlobalTransform;
 const MEDIUM_SHAPE_SPHERE: u32 = 0;
 const MEDIUM_SHAPE_CYLINDER: u32 = 1;
 const MEDIUM_SHAPE_CUBOID: u32 = 2;
+
+/// The kind of `Medium` in `bindings.wesl` that has no functions.
+const MEDIUM_KIND_EVEN: u32 = 0;
 
 /// Asymmetries closer to zero than this are zero: the inverse of the phase function divides by them.
 const MIN_MEDIUM_ASYMMETRY: f32 = 0.001;
@@ -24,8 +28,22 @@ pub struct GpuMedium {
     unit_from_world_z: Vec3,
     asymmetry: f32,
     center: Vec3,
+    kind: u32,
     albedo: Vec3,
     emission: Vec3,
+    half_size: Vec3,
+}
+
+/// `medium_parameters` in `bindings.wesl`: one block for each of [`GpuMedia`].
+pub type GpuMediumParameters = [[UVec4; MEDIUM_PARAMETER_VECTORS]; MAX_RAYTRACING_MEDIA];
+
+/// Takes the first [`MAX_RAYTRACING_MEDIA`] of `blocks`.
+pub fn medium_parameters(blocks: &[[UVec4; MEDIUM_PARAMETER_VECTORS]]) -> GpuMediumParameters {
+    let mut gpu = GpuMediumParameters::default();
+    for (item, block) in gpu.iter_mut().zip(blocks) {
+        *item = *block;
+    }
+    gpu
 }
 
 /// The media of the scene. The fields are in the order of `Media` in `bindings.wesl`.
@@ -68,6 +86,51 @@ impl RaytracingMediumShape {
     }
 }
 
+impl RaytracingMediumContent {
+    /// The block of [`GpuMediumParameters`]. An even medium has none and leaves it zero.
+    pub fn parameters(&self) -> [UVec4; MEDIUM_PARAMETER_VECTORS] {
+        match *self {
+            Self::Even { .. } => Default::default(),
+            Self::Field { parameters, .. } => parameters,
+        }
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        let (extinction, albedo, asymmetry, emission) = match *self {
+            Self::Even {
+                extinction,
+                albedo,
+                asymmetry,
+                emission,
+            } => (extinction, albedo, asymmetry, emission),
+            Self::Field { kind, .. } => {
+                return if kind == MEDIUM_KIND_EVEN {
+                    Err("has no function: its kind is 0")
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        if !(extinction.is_finite() && extinction >= 0.0) {
+            return Err("has an extinction that is negative or not a finite number");
+        }
+        if !(albedo.is_finite()
+            && albedo.cmpge(Vec3::ZERO).all()
+            && albedo.cmple(Vec3::ONE).all())
+        {
+            return Err("has an albedo outside 0 to 1");
+        }
+        // The negated comparison also refuses what is not a number
+        if !(asymmetry.abs() <= MAX_MEDIUM_ASYMMETRY) {
+            return Err("has an asymmetry outside -0.95 to 0.95");
+        }
+        if !(emission.is_finite() && emission.cmpge(Vec3::ZERO).all()) {
+            return Err("has an emission that is negative or not a finite number");
+        }
+        Ok(())
+    }
+}
+
 impl RaytracingMedium {
     /// The matrix from the unit shape to the world, without the translation.
     fn world_from_unit(&self, transform: &GlobalTransform) -> DMat3 {
@@ -83,22 +146,7 @@ impl RaytracingMedium {
     /// Whether a path tracer can draw this medium. An error completes the sentence that starts with
     /// the medium's name.
     pub fn check(&self, transform: &GlobalTransform) -> Result<(), &'static str> {
-        if !(self.extinction.is_finite() && self.extinction >= 0.0) {
-            return Err("has an extinction that is negative or not a finite number");
-        }
-        if !(self.albedo.is_finite()
-            && self.albedo.cmpge(Vec3::ZERO).all()
-            && self.albedo.cmple(Vec3::ONE).all())
-        {
-            return Err("has an albedo outside 0 to 1");
-        }
-        // The negated comparison also refuses what is not a number
-        if !(self.asymmetry.abs() <= MAX_MEDIUM_ASYMMETRY) {
-            return Err("has an asymmetry outside -0.95 to 0.95");
-        }
-        if !(self.emission.is_finite() && self.emission.cmpge(Vec3::ZERO).all()) {
-            return Err("has an emission that is negative or not a finite number");
-        }
+        self.content.check()?;
         if !transform.translation().is_finite() {
             return Err("has a position that is not a finite number");
         }
@@ -117,32 +165,54 @@ impl RaytracingMedium {
         Ok(())
     }
 
-    /// Whether light passes this medium as if it were not there.
+    /// Whether light passes this medium as if it were not there. What a function gives is known only
+    /// on the GPU, so a [`RaytracingMediumContent::Field`] is never empty.
     pub fn is_empty(&self) -> bool {
-        self.extinction == 0.0 && self.emission == Vec3::ZERO
+        match self.content {
+            RaytracingMediumContent::Even {
+                extinction,
+                emission,
+                ..
+            } => extinction == 0.0 && emission == Vec3::ZERO,
+            RaytracingMediumContent::Field { .. } => false,
+        }
     }
 }
 
 impl GpuMedium {
     /// The GPU form of a medium that passed [`RaytracingMedium::check`].
     pub fn new(medium: &RaytracingMedium, transform: &GlobalTransform) -> Self {
-        let (shape, _) = medium.shape.unit_shape();
+        let (shape, half) = medium.shape.unit_shape();
         // Inverted in double precision: a wide, flat bound has rows of very different length
         let rows = medium.world_from_unit(transform).inverse().transpose();
-        Self {
+        let bound = Self {
             unit_from_world_x: rows.x_axis.as_vec3(),
             shape,
             unit_from_world_y: rows.y_axis.as_vec3(),
-            extinction: medium.extinction,
             unit_from_world_z: rows.z_axis.as_vec3(),
-            asymmetry: if medium.asymmetry.abs() < MIN_MEDIUM_ASYMMETRY {
-                0.0
-            } else {
-                medium.asymmetry
-            },
             center: transform.translation(),
-            albedo: medium.albedo,
-            emission: medium.emission,
+            half_size: half.as_vec3(),
+            ..Self::default()
+        };
+        match medium.content {
+            RaytracingMediumContent::Even {
+                extinction,
+                albedo,
+                asymmetry,
+                emission,
+            } => Self {
+                kind: MEDIUM_KIND_EVEN,
+                extinction,
+                asymmetry: if asymmetry.abs() < MIN_MEDIUM_ASYMMETRY {
+                    0.0
+                } else {
+                    asymmetry
+                },
+                albedo,
+                emission,
+                ..bound
+            },
+            RaytracingMediumContent::Field { kind, .. } => Self { kind, ..bound },
         }
     }
 }
@@ -155,22 +225,45 @@ mod tests {
     use bevy_transform::components::Transform;
     use core::f32::consts::FRAC_PI_2;
 
+    fn even(extinction: f32, albedo: Vec3, asymmetry: f32, emission: Vec3) -> RaytracingMedium {
+        RaytracingMedium {
+            shape: BALL,
+            content: RaytracingMediumContent::Even {
+                extinction,
+                albedo,
+                asymmetry,
+                emission,
+            },
+        }
+    }
+
     fn fog(shape: RaytracingMediumShape) -> RaytracingMedium {
         RaytracingMedium {
             shape,
-            extinction: 0.25,
-            albedo: Vec3::new(0.9, 0.8, 0.7),
-            asymmetry: 0.5,
-            emission: Vec3::new(1.0, 2.0, 3.0),
+            ..even(0.25, ALBEDO, 0.5, GLOW)
         }
     }
+
+    fn field(kind: u32) -> RaytracingMedium {
+        RaytracingMedium {
+            shape: BALL,
+            content: RaytracingMediumContent::Field {
+                kind,
+                parameters: [UVec4::splat(7); MEDIUM_PARAMETER_VECTORS],
+            },
+        }
+    }
+
+    const ALBEDO: Vec3 = Vec3::new(0.9, 0.8, 0.7);
+    const GLOW: Vec3 = Vec3::new(1.0, 2.0, 3.0);
 
     const BALL: RaytracingMediumShape = RaytracingMediumShape::Sphere { radius: 2.0 };
 
     #[test]
     fn medium_layout_matches_the_shader() {
-        assert_eq!(GpuMedium::SHADER_SIZE.get(), 96);
-        assert_eq!(GpuMedia::SHADER_SIZE.get(), 16 + 96 * 16);
+        assert_eq!(GpuMedium::SHADER_SIZE.get(), 112);
+        assert_eq!(GpuMedia::SHADER_SIZE.get(), 16 + 112 * 32);
+        assert_eq!(GpuMediumParameters::SHADER_SIZE.get(), 512 * 32);
 
         let medium = GpuMedium {
             unit_from_world_x: Vec3::new(1.0, 2.0, 3.0),
@@ -180,8 +273,10 @@ mod tests {
             unit_from_world_z: Vec3::new(9.0, 10.0, 11.0),
             asymmetry: 12.0,
             center: Vec3::new(13.0, 14.0, 15.0),
+            kind: 16,
             albedo: Vec3::new(17.0, 18.0, 19.0),
             emission: Vec3::new(21.0, 22.0, 23.0),
+            half_size: Vec3::new(25.0, 26.0, 27.0),
         };
         let mut buffer = StorageBuffer::new(Vec::<u8>::new());
         buffer.write(&GpuMedia::new(&[medium])).unwrap();
@@ -196,16 +291,15 @@ mod tests {
             ])
         };
         assert_eq!(word(0), 1, "count");
-        for index in 1..=24_usize {
+        for index in 1..=28_usize {
             // The words after the last three vectors are padding
-            if [16, 20, 24].contains(&index) {
+            if [20, 24, 28].contains(&index) {
                 continue;
             }
             let value = word(3 + index);
-            let expected = if index == 4 {
-                4
-            } else {
-                (index as f32).to_bits()
+            let expected = match index {
+                4 | 16 => index as u32,
+                _ => (index as f32).to_bits(),
             };
             assert_eq!(value, expected, "word {index} of the medium");
         }
@@ -252,38 +346,15 @@ mod tests {
         assert!(!good.is_empty());
 
         for broken in [
-            RaytracingMedium {
-                extinction: -1.0,
-                ..good
-            },
-            RaytracingMedium {
-                extinction: f32::NAN,
-                ..good
-            },
-            RaytracingMedium {
-                extinction: f32::INFINITY,
-                ..good
-            },
-            RaytracingMedium {
-                albedo: Vec3::new(0.5, 1.01, 0.5),
-                ..good
-            },
-            RaytracingMedium {
-                albedo: Vec3::new(0.5, f32::NAN, 0.5),
-                ..good
-            },
-            RaytracingMedium {
-                asymmetry: 0.96,
-                ..good
-            },
-            RaytracingMedium {
-                asymmetry: f32::NAN,
-                ..good
-            },
-            RaytracingMedium {
-                emission: Vec3::new(0.0, -1.0, 0.0),
-                ..good
-            },
+            even(-1.0, ALBEDO, 0.5, GLOW),
+            even(f32::NAN, ALBEDO, 0.5, GLOW),
+            even(f32::INFINITY, ALBEDO, 0.5, GLOW),
+            even(0.25, Vec3::new(0.5, 1.01, 0.5), 0.5, GLOW),
+            even(0.25, Vec3::new(0.5, f32::NAN, 0.5), 0.5, GLOW),
+            even(0.25, ALBEDO, 0.96, GLOW),
+            even(0.25, ALBEDO, f32::NAN, GLOW),
+            even(0.25, ALBEDO, 0.5, Vec3::new(0.0, -1.0, 0.0)),
+            field(MEDIUM_KIND_EVEN),
             fog(RaytracingMediumShape::Sphere { radius: 0.0 }),
             fog(RaytracingMediumShape::Sphere { radius: f32::NAN }),
             fog(RaytracingMediumShape::Cuboid {
@@ -306,24 +377,29 @@ mod tests {
 
     #[test]
     fn only_a_medium_that_does_nothing_is_empty() {
-        let glow = RaytracingMedium {
-            extinction: 0.0,
-            ..fog(BALL)
-        };
-        assert!(!glow.is_empty());
-        let nothing = RaytracingMedium {
-            emission: Vec3::ZERO,
-            ..glow
-        };
-        assert!(nothing.is_empty());
+        assert!(!even(0.0, ALBEDO, 0.5, GLOW).is_empty());
+        assert!(!even(0.25, ALBEDO, 0.5, Vec3::ZERO).is_empty());
+        assert!(even(0.0, ALBEDO, 0.5, Vec3::ZERO).is_empty());
+        assert!(!field(1).is_empty());
+    }
+
+    #[test]
+    fn a_field_keeps_its_kind_parameters_and_local_size() {
+        let medium = field(3);
+        assert_eq!(medium.check(&GlobalTransform::IDENTITY), Ok(()));
+        let wide = GlobalTransform::from_scale(Vec3::splat(5.0));
+        let gpu = GpuMedium::new(&medium, &wide);
+        assert_eq!(gpu.kind, 3);
+        assert_eq!(gpu.half_size, Vec3::splat(2.0));
+
+        let blocks = medium_parameters(&[medium.content.parameters()]);
+        assert_eq!(blocks[0], [UVec4::splat(7); MEDIUM_PARAMETER_VECTORS]);
+        assert_eq!(blocks[1], [UVec4::ZERO; MEDIUM_PARAMETER_VECTORS]);
     }
 
     #[test]
     fn an_almost_even_phase_function_is_even() {
-        let faint = RaytracingMedium {
-            asymmetry: 0.0005,
-            ..fog(BALL)
-        };
+        let faint = even(0.25, ALBEDO, 0.0005, GLOW);
         assert_eq!(
             GpuMedium::new(&faint, &GlobalTransform::IDENTITY).asymmetry,
             0.0
