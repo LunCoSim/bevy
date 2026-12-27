@@ -2,9 +2,9 @@ use super::{
     allocator::{IndexAllocator, RetainedBindingArray, SlotAllocator},
     assets::AssetState,
     lights::{GpuLightSource, LightSourceId, LightState},
-    BlasManager, RaytracingMesh3d, RaytracingSceneBindings, RaytracingSurface, UnresolvedInstance,
-    SURFACE_PARAMETER_VECTORS,
+    BlasManager, RaytracingMesh3d, RaytracingSceneBindings, UnresolvedInstance,
 };
+use crate::scene::{RaytracingSurface, SURFACE_PARAMETER_VECTORS};
 use bevy_asset::AssetId;
 use bevy_ecs::{
     entity::{Entity, EntityHashMap, EntityHashSet},
