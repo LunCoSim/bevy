@@ -59,6 +59,52 @@ const MATERIAL_DOUBLE_SIDED = 1u;
 
 const TEXTURE_MAP_NONE = 0xFFFFFFFFu;
 
+/// The bit of `material_ids` that says the rest is a place in `surfaces`, not in `materials`.
+const SURFACE_FUNCTION = 0x80000000u;
+const SURFACE_NONE = 0xFFFFFFFFu;
+/// `flags` of a `Surface`: it is drawn on both of its sides.
+const SURFACE_DOUBLE_SIDED = 1u;
+
+/// A surface that a function in `surface_functions.wesl` describes. `GpuSurface` in
+/// `binder/instances.rs` has the same layout.
+struct Surface {
+    /// Selects the function
+    kind: u32,
+    flags: u32,
+    _padding0: u32,
+    _padding1: u32,
+    /// The parameters of the function. As bits, because they may hold integers
+    parameters: array<vec4<u32>, 32>,
+}
+
+/// Where a ray meets a surface that is a function.
+struct SurfacePoint {
+    world_position: vec3<f32>,
+    /// In the units and axes of the mesh
+    local_position: vec3<f32>,
+    /// The directions of the mesh's axes in the world, each of length 1
+    world_from_local: mat3x3<f32>,
+    /// World units per unit of the mesh, along each of its axes
+    local_scale: vec3<f32>,
+    /// The smooth normal of the mesh, on its front, of length 1
+    world_normal: vec3<f32>,
+    uv: vec2<f32>,
+}
+
+/// What the function gives for that point.
+struct SurfaceSample {
+    /// There is a hole here
+    cut: bool,
+    base_color: vec3<f32>,
+    perceptual_roughness: f32,
+    metallic: f32,
+    reflectance: f32,
+    /// On the front, like `SurfacePoint::world_normal`
+    world_normal: vec3<f32>,
+    /// cd/m2
+    emission: vec3<f32>,
+}
+
 const MIRROR_ROUGHNESS_THRESHOLD = 0.001f;
 
 struct LightSource {
@@ -112,6 +158,7 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(7) var<storage> transforms: array<mat3x4<f32>>;
 @group(0) @binding(8) var<storage> previous_frame_transforms: array<mat3x4<f32>>;
 @group(0) @binding(9) var<storage> geometry_ids: array<InstanceGeometryIds>;
+/// Places in `materials`, or in `surfaces` with SURFACE_FUNCTION.
 @group(0) @binding(10) var<storage> material_ids: array<u32>;
 @group(0) @binding(11) var<storage> light_sources: array<LightSource>;
 @group(0) @binding(12) var<storage> directional_lights: array<DirectionalLight>;
@@ -126,6 +173,7 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 /// The parameters of the functions in `media_fields.wesl`, one block for each of `media.items`. As
 /// bits, because a block may hold integers.
 @group(0) @binding(21) var<storage> medium_parameters: array<array<vec4<u32>, 32>, MAX_MEDIA>;
+@group(0) @binding(22) var<storage> surfaces: array<Surface>;
 
 const MAX_MEDIA = 32u;
 const MEDIUM_SHAPE_SPHERE = 0u;
@@ -233,6 +281,11 @@ struct ResolvedRayHitFull {
     face_world_normal: vec3<f32>,
     /// The material is drawn on both of its sides.
     double_sided: bool,
+    /// The place in `surfaces`, or SURFACE_NONE. `material` is then black: `surfaces.wesl` has the
+    /// function that gives it.
+    surface: u32,
+    /// In the units and axes of the mesh.
+    local_position: vec3<f32>,
 }
 
 fn resolve_material(material: Material, uv: vec2<f32>) -> ResolvedMaterial {
@@ -292,7 +345,9 @@ fn transform_positions(transform: mat4x4<f32>, vertices: array<Vertex, 3>) -> ar
 
 fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: vec3<f32>) -> ResolvedRayHitFull {
     let material_id = material_ids[instance_id];
-    let material = materials[material_id];
+    let is_function = (material_id & SURFACE_FUNCTION) != 0u;
+    let surface = select(SURFACE_NONE, material_id & ~SURFACE_FUNCTION, is_function);
+    let material = materials[select(material_id, 0u, is_function)];
 
     let transform = affine3_to_square(transforms[instance_id]);
     let previous_frame_transform = affine3_to_square(previous_frame_transforms[instance_id]);
@@ -323,7 +378,7 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let geometric_world_normal = world_normal;
     let local_face_normal = cross(vertices[1].position - vertices[0].position, vertices[2].position - vertices[0].position);
     let face_world_normal = normalize(determinant_sign * (cofactor * local_face_normal));
-    if material.normal_map_texture_id != TEXTURE_MAP_NONE {
+    if !is_function && material.normal_map_texture_id != TEXTURE_MAP_NONE {
         let TBN = calculate_tbn_mikktspace(world_normal, world_tangent);
         let T = TBN[0];
         let B = TBN[1];
@@ -342,7 +397,16 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
     let triangle_edge1 = world_vertices[0] - world_vertices[2];
     let triangle_area = length(cross(triangle_edge0, triangle_edge1)) / 2.0;
 
-    let resolved_material = resolve_material(material, uv);
+    let local_position = mat3x3(vertices[0].position, vertices[1].position, vertices[2].position) * barycentrics;
+
+    var resolved_material: ResolvedMaterial;
+    var double_sided: bool;
+    if is_function {
+        double_sided = (surfaces[surface].flags & SURFACE_DOUBLE_SIDED) != 0u;
+    } else {
+        resolved_material = resolve_material(material, uv);
+        double_sided = (material.flags & MATERIAL_DOUBLE_SIDED) != 0u;
+    }
 
     return ResolvedRayHitFull(
         world_position,
@@ -356,6 +420,8 @@ fn resolve_triangle_data_full(instance_id: u32, triangle_id: u32, barycentrics: 
         resolved_material,
         ray_offset,
         face_world_normal,
-        (material.flags & MATERIAL_DOUBLE_SIDED) != 0u,
+        double_sided,
+        surface,
+        local_position,
     );
 }

@@ -76,6 +76,13 @@ pub struct PathtracerOverruns {
     pub passed_backs: u32,
     /// Paths that ended because they asked the functions of the media for too many samples.
     pub field_evaluations: u32,
+    /// Paths with a ray that met more than 64 holes in surfaces that are functions.
+    pub cut_outs: u32,
+    /// Paths that got a value from the function of a surface that is not a number or is negative.
+    pub wrong_surfaces: u32,
+    /// One such surface, if there are any:
+    /// [`surface_entity`](crate::scene::RaytracingSceneBindings::surface_entity) gives its entity.
+    pub wrong_surface: u32,
     /// In the order of the traced media: [`ExtractedMedia`](crate::scene::ExtractedMedia).
     pub media: [MediumOverruns; MAX_RAYTRACING_MEDIA],
 }
@@ -149,18 +156,21 @@ mod tests {
 
     #[test]
     fn overruns_are_read_in_the_layout_of_the_shader() {
-        assert_eq!(PathtracerOverruns::SHADER_SIZE.get(), 8 + 16 * 32);
-        let bytes: Vec<u8> = (0..130_u32).flat_map(u32::to_le_bytes).collect();
+        assert_eq!(PathtracerOverruns::SHADER_SIZE.get(), 20 + 16 * 32);
+        let bytes: Vec<u8> = (0..133_u32).flat_map(u32::to_le_bytes).collect();
         let overruns: PathtracerOverruns = StorageBuffer::new(bytes).create().unwrap();
         assert_eq!(overruns.passed_backs, 0);
         assert_eq!(overruns.field_evaluations, 1);
+        assert_eq!(overruns.cut_outs, 2);
+        assert_eq!(overruns.wrong_surfaces, 3);
+        assert_eq!(overruns.wrong_surface, 4);
         assert_eq!(
             overruns.media[31],
             MediumOverruns {
-                tracking_steps: 126,
-                above_majorant: 127,
-                invalid_samples: 128,
-                too_thick: 129,
+                tracking_steps: 129,
+                above_majorant: 130,
+                invalid_samples: 131,
+                too_thick: 132,
             }
         );
     }

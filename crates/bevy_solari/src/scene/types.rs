@@ -15,20 +15,44 @@ use derive_more::derive::From;
 /// use the following set of vertex attributes: `{POSITION, NORMAL, UV_0, TANGENT}`, use [`bevy_mesh::PrimitiveTopology::TriangleList`],
 /// and use [`bevy_mesh::Indices::U32`].
 ///
-/// The material used for this entity must be [`MeshMaterial3d<StandardMaterial>`].
+/// The entity also has a [`MeshMaterial3d<StandardMaterial>`], or a [`RaytracingSurface`] in its place.
 #[derive(
     Component, FromTemplate, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From,
 )]
 #[reflect(Component, Default, Clone, PartialEq)]
-#[require(MeshMaterial3d<StandardMaterial>, Transform, SyncToRenderWorld)]
+#[require(Transform, SyncToRenderWorld)]
 pub struct RaytracingMesh3d(pub Handle<Mesh>);
+
+/// The number of four-word vectors in the parameters of a [`RaytracingSurface`].
+pub const SURFACE_PARAMETER_VECTORS: usize = 32;
+
+/// What a [`RaytracingMesh3d`] is made of, given by a shader function of the point that a ray hits.
+/// It takes precedence over a [`MeshMaterial3d<StandardMaterial>`] on the same entity.
+///
+/// The function is in the asset at
+/// [`SURFACE_FUNCTIONS_SHADER_PATH`](crate::scene::SURFACE_FUNCTIONS_SHADER_PATH), and may leave
+/// holes in the mesh. What it emits is known on the GPU only, so the surface is no light source:
+/// scattered rays find its light, and light samples do not. The realtime lighting takes such a
+/// surface as black.
+#[derive(Component, Clone, Copy, Debug, Reflect, PartialEq, Eq)]
+#[reflect(Component, Clone, PartialEq)]
+#[require(SyncToRenderWorld)]
+pub struct RaytracingSurface {
+    /// The number by which the shader selects the function.
+    pub kind: u32,
+    /// The surface is drawn on both of its sides, as with
+    /// [`StandardMaterial::double_sided`].
+    pub double_sided: bool,
+    /// The parameters of the function, as bits.
+    pub parameters: [UVec4; SURFACE_PARAMETER_VECTORS],
+}
 
 /// Why an instance with a [`RaytracingMesh3d`] is not in the raytraced scene, so that no ray hits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnresolvedInstance {
     /// Its mesh is not on the GPU, or has no acceleration structure.
     Mesh,
-    /// Its material does not exist, or a texture of it is not on the GPU.
+    /// It has no material, its material does not exist, or a texture of it is not on the GPU.
     Material,
     /// The meshes of the scene fill more than `limit` buffers.
     TooManyMeshBuffers { limit: u32 },

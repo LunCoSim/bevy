@@ -10,8 +10,8 @@ pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData}
 pub use extract::ExtractedMedia;
 pub use types::{
     RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
-    RaytracingMesh3d, RaytracingOrder, UnresolvedInstance, MAX_MEDIUM_ASYMMETRY,
-    MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS,
+    RaytracingMesh3d, RaytracingOrder, RaytracingSurface, UnresolvedInstance, MAX_MEDIUM_ASYMMETRY,
+    MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS, SURFACE_PARAMETER_VECTORS,
 };
 
 use crate::SolariPlugins;
@@ -48,6 +48,13 @@ use tracing::warn;
 /// functions, selects by `kind`, and reads the block of the medium in `medium_parameters`.
 pub const MEDIUM_FIELDS_SHADER_PATH: &str = "embedded://bevy_solari/scene/media_fields.wesl";
 
+/// The asset path of the shader with the functions of the [`RaytracingSurface`]s.
+///
+/// It is replaced as [`MEDIUM_FIELDS_SHADER_PATH`] is. Its one function selects by `kind`, and reads
+/// the block of the surface in `surfaces`.
+pub const SURFACE_FUNCTIONS_SHADER_PATH: &str =
+    "embedded://bevy_solari/scene/surface_functions.wesl";
+
 /// Creates acceleration structures and binding arrays of resources for raytracing.
 pub struct RaytracingScenePlugin;
 
@@ -57,6 +64,8 @@ impl Plugin for RaytracingScenePlugin {
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "media_fields.wesl");
         load_shader_library!(app, "media.wesl");
+        load_shader_library!(app, "surface_functions.wesl");
+        load_shader_library!(app, "surfaces.wesl");
         load_shader_library!(app, "sampling.wesl");
         embedded_asset!(app, "binder/setup_tlas_instances.wesl");
     }

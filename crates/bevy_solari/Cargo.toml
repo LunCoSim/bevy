@@ -36,7 +36,7 @@ bevy_utils = { version = "0.20.0" }
 bevy_transform = { version = "0.20.0" }
 
 # other
-bytemuck = { version = "1" }
+bytemuck = { version = "1", features = ["min_const_generics"] }
 derive_more = { version = "2", default-features = false, features = ["from"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 wgpu = { version = "30", default-features = false }

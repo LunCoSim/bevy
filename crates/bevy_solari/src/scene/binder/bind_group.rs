@@ -23,7 +23,7 @@ use tracing::info_span;
 pub struct BindGroupCacheState {
     cached: [Option<BindGroup>; 2],
     pub invalid: bool,
-    last_buffer_ids: [Option<BufferId>; 13],
+    last_buffer_ids: [Option<BufferId>; 14],
     last_light_count: u32,
     last_dfg_ids: Option<(TextureViewId, SamplerId)>,
     last_environment_map_light_id: Option<TextureViewId>,
@@ -43,7 +43,7 @@ impl BindGroupCacheState {
         Self {
             cached: [None, None],
             invalid: true,
-            last_buffer_ids: [None; 13],
+            last_buffer_ids: [None; 14],
             last_light_count: 0,
             last_dfg_ids: None,
             last_environment_map_light_id: None,
@@ -69,7 +69,7 @@ fn buffer_bindings<'a>(
 
 impl RaytracingSceneBindings {
     /// Each sparse buffer's GPU buffer id, or `None` where it has not been created yet.
-    fn buffer_ids(&self) -> [Option<BufferId>; 13] {
+    fn buffer_ids(&self) -> [Option<BufferId>; 14] {
         [
             self.assets.materials.buffer().map(Buffer::id),
             self.instances.transforms.buffer().map(Buffer::id),
@@ -79,6 +79,7 @@ impl RaytracingSceneBindings {
                 .map(Buffer::id),
             self.instances.geometry_ids.buffer().map(Buffer::id),
             self.instances.material_ids.buffer().map(Buffer::id),
+            self.instances.surfaces.buffer().map(Buffer::id),
             self.instances.blas_refs.buffer().map(Buffer::id),
             self.lights.sources.buffer().map(Buffer::id),
             self.lights.directional_lights.buffer().map(Buffer::id),
@@ -208,6 +209,12 @@ impl RaytracingSceneBindings {
             .buffer()
             .unwrap()
             .as_entire_buffer_binding();
+        let surfaces = self
+            .instances
+            .surfaces
+            .buffer()
+            .unwrap()
+            .as_entire_buffer_binding();
         let directional_lights = self
             .lights
             .directional_lights
@@ -259,6 +266,7 @@ impl RaytracingSceneBindings {
                 local_lights,
                 &self.media_buffer,
                 &self.medium_parameters_buffer,
+                surfaces,
             )),
         )
     }
@@ -444,6 +452,9 @@ fn prepare_sparse_uploads(
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     instances
         .material_ids
+        .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
+    instances
+        .surfaces
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     if bindings.tlas.uses_raw_build() {
         instances

@@ -2,6 +2,7 @@ use super::{
     binder::{GpuLocalLight, GpuMedium},
     types::{MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS},
     RaytracingLight, RaytracingMedium, RaytracingMesh3d, RaytracingOrder, RaytracingSceneBindings,
+    RaytracingSurface,
 };
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
 use bevy_camera::Camera;
@@ -11,7 +12,7 @@ use bevy_ecs::{
     message::MessageReader,
     query::{Added, Changed, Or, With, Without},
     resource::Resource,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, EntityCommands, Query, Res, ResMut},
 };
 use bevy_image::Image;
 use bevy_light::{
@@ -32,7 +33,8 @@ pub fn extract_raytracing_scene_structural(
             (
                 RenderEntity,
                 &RaytracingMesh3d,
-                &MeshMaterial3d<StandardMaterial>,
+                Option<&MeshMaterial3d<StandardMaterial>>,
+                Option<&RaytracingSurface>,
                 &GlobalTransform,
                 Option<&PreviousGlobalTransform>,
             ),
@@ -50,16 +52,37 @@ pub fn extract_raytracing_scene_structural(
         }
     }
 
-    for (render_entity, mesh, material, transform, previous_frame_transform) in &new_instances {
-        commands.entity(render_entity).insert((
-            mesh.clone(),
-            material.clone(),
+    for (render_entity, mesh, material, surface, transform, previous_frame_transform) in
+        &new_instances
+    {
+        let mut entity = commands.entity(render_entity);
+        entity.insert((
             *transform,
             previous_frame_transform
                 .cloned()
                 .unwrap_or(PreviousGlobalTransform(transform.affine())),
         ));
+        insert_instance(&mut entity, mesh, material, surface);
     }
+}
+
+/// Gives a render world instance its mesh and what it is made of. The mesh is written every time, so
+/// that an instance which only lost a component also counts as changed.
+fn insert_instance(
+    entity: &mut EntityCommands,
+    mesh: &RaytracingMesh3d,
+    material: Option<&MeshMaterial3d<StandardMaterial>>,
+    surface: Option<&RaytracingSurface>,
+) {
+    entity.insert(mesh.clone());
+    match material {
+        Some(material) => entity.insert(material.clone()),
+        None => entity.remove::<MeshMaterial3d<StandardMaterial>>(),
+    };
+    match surface {
+        Some(surface) => entity.insert(*surface),
+        None => entity.remove::<RaytracingSurface>(),
+    };
 }
 
 /// Copies the transforms of moved raytracing instances from the main world
@@ -91,27 +114,40 @@ pub fn extract_raytracing_scene_transforms(
         });
 }
 
-/// Updates the mesh and material of existing raytracing instances in the render world.
+/// Updates the mesh, material and surface of existing raytracing instances in the render world.
 pub fn extract_raytracing_scene_meshes_and_materials(
     main_instances: Extract<
+        Query<(
+            RenderEntity,
+            &RaytracingMesh3d,
+            Option<&MeshMaterial3d<StandardMaterial>>,
+            Option<&RaytracingSurface>,
+        )>,
+    >,
+    changed: Extract<
         Query<
+            Entity,
             (
-                RenderEntity,
-                &RaytracingMesh3d,
-                &MeshMaterial3d<StandardMaterial>,
+                With<RaytracingMesh3d>,
+                Or<(
+                    Changed<RaytracingMesh3d>,
+                    Changed<MeshMaterial3d<StandardMaterial>>,
+                    Changed<RaytracingSurface>,
+                )>,
             ),
-            Or<(
-                Changed<RaytracingMesh3d>,
-                Changed<MeshMaterial3d<StandardMaterial>>,
-            )>,
         >,
     >,
-    mut render_instances: Query<(&mut RaytracingMesh3d, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut removed_materials: Extract<RemovedComponents<MeshMaterial3d<StandardMaterial>>>,
+    mut removed_surfaces: Extract<RemovedComponents<RaytracingSurface>>,
+    mut commands: Commands,
 ) {
-    for (render_entity, new_mesh, new_material) in &main_instances {
-        if let Ok((mut mesh, mut material)) = render_instances.get_mut(render_entity) {
-            *mesh = new_mesh.clone();
-            *material = new_material.clone();
+    for main_entity in changed
+        .iter()
+        .chain(removed_materials.read())
+        .chain(removed_surfaces.read())
+    {
+        if let Ok((render_entity, mesh, material, surface)) = main_instances.get(main_entity) {
+            insert_instance(&mut commands.entity(render_entity), mesh, material, surface);
         }
     }
 }

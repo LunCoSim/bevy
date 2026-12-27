@@ -73,6 +73,13 @@ impl RaytracingSceneBindings {
         self.instances.unresolved()
     }
 
+    /// The render world entity of the surface that
+    /// [`PathtracerOverruns::wrong_surface`](crate::pathtracer::PathtracerOverruns::wrong_surface)
+    /// names.
+    pub fn surface_entity(&self, slot: u32) -> Option<Entity> {
+        self.instances.surface_entity(slot)
+    }
+
     /// Records that a lighting pass read `previous_frame_light_id_translations`, so the next
     /// frame's table translates from this frame's light ids rather than older ones.
     pub fn note_light_translations_consumed(&self) {
@@ -112,6 +119,7 @@ impl FromWorld for RaytracingSceneBindings {
                     storage_buffer_read_only_sized(false, None),
                     storage_buffer_read_only::<GpuMedia>(false),
                     storage_buffer_read_only::<GpuMediumParameters>(false),
+                    storage_buffer_read_only_sized(false, None),
                 ),
             ),
         );
@@ -208,6 +216,13 @@ pub fn prepare_raytracing_scene_resources(
         &changed_instances,
     );
 
+    if needs_previous_frame_data && bindings.instances.has_surfaces() {
+        once!(warn!(
+            "Solari's realtime lighting does not support surfaces that are shader functions. They \
+             are black in the raytraced scene."
+        ));
+    }
+
     // Update the light set, now that emissive instances are resolved
     let mut local_lights = local_lights.0.as_slice();
     let mut gpu_media = media.media.clone();
@@ -282,6 +297,8 @@ fn write_sparse_buffers(
     instances.geometry_ids.write_buffers(device, queue);
     instances.material_ids.grow(1);
     instances.material_ids.write_buffers(device, queue);
+    instances.surfaces.grow(1);
+    instances.surfaces.write_buffers(device, queue);
     if bindings.tlas.uses_raw_build() {
         instances.blas_refs.grow(1);
         instances.blas_refs.write_buffers(device, queue);

@@ -1,7 +1,8 @@
 import bevy_pbr::render::pbr_lighting::D_GGX;
 import bevy_pbr::render::utils::{rand_vec2f, rand_u, rand_range_u};
 import bevy_render::maths::{PI_2, orthonormalize};
-import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, LIGHT_SOURCE_KIND_MEDIUM, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::bindings::{trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, LIGHT_SOURCE_KIND_MEDIUM, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::surfaces::{is_blocked, trace_to_surface};
 import package::scene::media::{media_transmittance, medium_interval, medium_light_direction, medium_light_pdf, medium_light_radiance};
 
 enable wgpu_ray_query;
@@ -168,8 +169,7 @@ fn local_light_visibility(ray_origin: vec3<f32>, wi: vec3<f32>, light_distance: 
     // The negated comparison also keeps a distance that is not a number away from the ray
     if !(ray_t_max > RAY_T_MIN) { return 1.0; }
 
-    let ray_hit = trace_ray(ray_origin, wi, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-    return f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
+    return f32(!is_blocked(ray_origin, wi, RAY_T_MIN, ray_t_max));
 }
 
 /// A point or spot light: a sphere of even luminance `intensity / (pi * radius^2)`, sampled over
@@ -257,7 +257,7 @@ fn sample_medium_light(i: u32, light_count: f32, ray_origin: vec3<f32>, rng: ptr
         return LightContribution(vec3(0.0), 0.0, 0.0, wi, false);
     }
 
-    let ray_hit = trace_ray(ray_origin, wi, RAY_T_MIN, interval.y, RAY_FLAG_NONE);
+    let ray_hit = trace_to_surface(ray_origin, wi, RAY_T_MIN, interval.y);
     if ray_hit.kind != RAY_QUERY_INTERSECTION_NONE {
         interval.y = ray_hit.t;
     }
@@ -377,8 +377,7 @@ fn trace_visibility(ray_origin: vec3<f32>, point: vec4<f32>) -> f32 {
 
     if ray_t_max < RAY_T_MIN { return 0.0; }
 
-    let ray_hit = trace_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-    return f32(ray_hit.kind == RAY_QUERY_INTERSECTION_NONE);
+    return f32(!is_blocked(ray_origin, ray_direction, RAY_T_MIN, ray_t_max));
 }
 
 fn trace_visibility_previous_frame(ray_origin: vec3<f32>, point: vec4<f32>) -> f32 {

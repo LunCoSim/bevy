@@ -4,7 +4,8 @@ import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
 import package::scene::media::{sample_media, phase_function, sample_phase_function, field_evaluations_spent, medium_problems, NO_MEDIUM, CAMERA_EMISSION_POINTS, BOUNCE_EMISSION_POINTS, PROBLEM_TRACKING_STEPS, PROBLEM_ABOVE_MAJORANT, PROBLEM_INVALID_SAMPLE, PROBLEM_TOO_THICK};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, media, MAX_MEDIA, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::surfaces::{trace_to_surface, resolve_surface, surface_with_wrong_value, cut_outs_spent};
+import package::scene::bindings::{media, MAX_MEDIA, SURFACE_NONE, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 
 enable wgpu_ray_query;
 
@@ -36,6 +37,9 @@ struct MediumStatus {
 struct Status {
     passed_backs: atomic<u32>,
     field_evaluations: atomic<u32>,
+    cut_outs: atomic<u32>,
+    wrong_surfaces: atomic<u32>,
+    wrong_surface: atomic<u32>,
     media: array<MediumStatus, MAX_MEDIA>,
 }
 @group(1) @binding(4) var<storage, read_write> status: Status;
@@ -87,7 +91,7 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var passed_backs = 0u;
     // The counter bounds the loop for every input, also for one that is not a number
     for (var path_event = 0u; path_event < MAX_PATH_EVENTS; path_event++) {
-        let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
+        let ray = trace_to_surface(ray_origin, ray_direction, ray_t_min, RAY_T_MAX);
 
         if media.count > 0u {
             let surface_distance = select(RAY_T_MAX, ray.t, ray.kind != RAY_QUERY_INTERSECTION_NONE);
@@ -123,7 +127,7 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
 
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
-            var ray_hit = resolve_ray_hit_full(ray);
+            var ray_hit = resolve_surface(ray).hit;
             let wo = -ray_direction;
 
             // A surface has two sides. The rasterizer does not draw the back of a one-sided surface,
@@ -152,8 +156,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             // Emissive contribution
             var mis_weight = 1.0;
             // Light sampling picks an emitter by its front, so the back of a two-sided one is found
-            // by this ray alone.
-            if p_bounce != 0.0 && !from_behind { // Not first bounce
+            // by this ray alone. So is all light of a surface that is a function.
+            if p_bounce != 0.0 && !from_behind && ray_hit.surface == SURFACE_NONE { // Not first bounce
                 let p_light = random_emissive_light_pdf(ray_hit, ray.t, NdotV);
                 mis_weight = power_heuristic(p_bounce, p_light);
             }
@@ -202,6 +206,11 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     count_medium_problems();
+    if cut_outs_spent { atomicAdd(&status.cut_outs, 1u); }
+    if surface_with_wrong_value != SURFACE_NONE {
+        atomicAdd(&status.wrong_surfaces, 1u);
+        atomicMax(&status.wrong_surface, surface_with_wrong_value);
+    }
 
     // Camera exposure
     radiance *= view.exposure;
