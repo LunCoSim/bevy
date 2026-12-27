@@ -7,7 +7,10 @@ use bevy_asset::embedded_asset;
 use bevy_shader::load_shader_library;
 pub use binder::prepare_raytracing_scene_resources;
 pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData};
-pub use types::{RaytracingLight, RaytracingMesh3d};
+pub use types::{
+    RaytracingLight, RaytracingMedium, RaytracingMediumShape, RaytracingMesh3d, RaytracingOrder,
+    MAX_MEDIUM_ASYMMETRY, MAX_RAYTRACING_MEDIA,
+};
 
 use crate::SolariPlugins;
 use bevy_app::{App, Plugin};
@@ -28,9 +31,10 @@ use binder::{
 use blas::{compact_raytracing_blas, delete_raytracing_blas, prepare_raytracing_blas, BlasManager};
 use extract::{
     extract_raytracing_environment_map_light, extract_raytracing_local_lights,
-    extract_raytracing_material_assets, extract_raytracing_scene_meshes_and_materials,
-    extract_raytracing_scene_structural, extract_raytracing_scene_transforms,
-    ExtractedEnvironmentMapLight, ExtractedLocalLights, StandardMaterialAssets,
+    extract_raytracing_material_assets, extract_raytracing_media, extract_raytracing_order,
+    extract_raytracing_scene_meshes_and_materials, extract_raytracing_scene_structural,
+    extract_raytracing_scene_transforms, ExtractedEnvironmentMapLight, ExtractedLocalLights,
+    ExtractedMedia, StandardMaterialAssets,
 };
 use tracing::warn;
 
@@ -41,6 +45,7 @@ impl Plugin for RaytracingScenePlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "brdf.wesl");
         load_shader_library!(app, "bindings.wesl");
+        load_shader_library!(app, "media.wesl");
         load_shader_library!(app, "sampling.wesl");
         embedded_asset!(app, "binder/setup_tlas_instances.wesl");
     }
@@ -66,6 +71,7 @@ impl Plugin for RaytracingScenePlugin {
         render_app
             .init_resource::<ExtractedEnvironmentMapLight>()
             .init_resource::<ExtractedLocalLights>()
+            .init_resource::<ExtractedMedia>()
             .init_gpu_resource::<BlasManager>()
             .init_gpu_resource::<StandardMaterialAssets>()
             .init_gpu_resource::<RaytracingSceneBindings>()
@@ -79,6 +85,8 @@ impl Plugin for RaytracingScenePlugin {
                     extract_raytracing_material_assets,
                     extract_raytracing_environment_map_light,
                     extract_raytracing_local_lights,
+                    extract_raytracing_order,
+                    extract_raytracing_media,
                 ),
             )
             .add_systems(

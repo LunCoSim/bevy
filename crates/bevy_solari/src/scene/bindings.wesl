@@ -121,6 +121,35 @@ const LIGHT_NOT_PRESENT_THIS_FRAME = 0xFFFFFFFFu;
 @group(0) @binding(17) var environment_map_sampler: sampler;
 @group(0) @binding(18) var<storage> environment_map_light: EnvironmentMapLight;
 @group(0) @binding(19) var<storage> local_lights: array<LocalLight>;
+@group(0) @binding(20) var<storage> media: Media;
+
+const MAX_MEDIA = 16u;
+const MEDIUM_SHAPE_SPHERE = 0u;
+const MEDIUM_SHAPE_CYLINDER = 1u;
+const MEDIUM_SHAPE_CUBOID = 2u;
+
+/// An even medium in a bound. `GpuMedium` in `binder/media.rs` has the same layout.
+struct Medium {
+    /// The rows of the matrix from the world to the space in which the bound is the unit sphere,
+    /// the cylinder of radius 1 and height -1 to 1 about Y, or the cube from -1 to 1
+    unit_from_world_x: vec3<f32>,
+    shape: u32,
+    unit_from_world_y: vec3<f32>,
+    /// 1/m
+    extinction: f32,
+    unit_from_world_z: vec3<f32>,
+    /// The Henyey-Greenstein g: 0, or at least 0.001 away from it
+    asymmetry: f32,
+    center: vec3<f32>,
+    albedo: vec3<f32>,
+    /// cd/m2 per metre of path
+    emission: vec3<f32>,
+}
+
+struct Media {
+    count: u32,
+    items: array<Medium, MAX_MEDIA>,
+}
 
 const RAY_T_MIN = 0.001f;
 // Farther than the Moon is from the Earth: a scene's far bodies are geometry like its near ones.

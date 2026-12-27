@@ -1,7 +1,8 @@
 import bevy_pbr::render::pbr_lighting::D_GGX;
 import bevy_pbr::render::utils::{rand_vec2f, rand_u, rand_range_u};
 import bevy_render::maths::{PI_2, orthonormalize};
-import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::media::media_transmittance;
 
 enable wgpu_ray_query;
 
@@ -138,7 +139,12 @@ fn sample_random_light(ray_origin: vec3<f32>, origin_world_normal: vec3<f32>, rn
 
     let sample = generate_light_sample(light_id, light_source, light_count, rng);
     var light_contribution = calculate_resolved_light_contribution(sample.resolved_light_sample, ray_origin, origin_world_normal);
-    light_contribution.radiance *= trace_visibility(ray_origin, sample.resolved_light_sample.world_position);
+    let world_position = sample.resolved_light_sample.world_position;
+    light_contribution.radiance *= trace_visibility(ray_origin, world_position);
+    if media.count > 0u {
+        let light_distance = select(RAY_T_MAX, distance(world_position.xyz, ray_origin), world_position.w == 1.0);
+        light_contribution.radiance *= media_transmittance(ray_origin, light_contribution.wi, light_distance);
+    }
     return light_contribution;
 }
 
@@ -205,6 +211,7 @@ fn sample_local_sphere(light: LocalLight, light_count: f32, ray_origin: vec3<f32
     }
 
     radiance *= local_light_visibility(ray_origin, wi, min(light_distance, center_distance - light.shadow_near), light);
+    if media.count > 0u { radiance *= media_transmittance(ray_origin, wi, light_distance); }
     return LightContribution(radiance, inverse_pdf, inverse_pdf, wi, false);
 }
 
@@ -232,6 +239,7 @@ fn sample_local_rect(light: LocalLight, light_count: f32, ray_origin: vec3<f32>,
     }
 
     radiance *= local_light_visibility(ray_origin, wi, light_distance, light);
+    if media.count > 0u { radiance *= media_transmittance(ray_origin, wi, light_distance); }
     return LightContribution(radiance, inverse_pdf, inverse_pdf * area_to_solid_angle, wi, false);
 }
 

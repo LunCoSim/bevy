@@ -1,4 +1,7 @@
-use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
+use super::{
+    prepare::{PathtracerAccumulationTexture, PathtracerOverruns, PathtracerStatus},
+    Pathtracer,
+};
 use crate::scene::RaytracingSceneBindings;
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
@@ -6,7 +9,7 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics as _,
     render_resource::{
-        binding_types::{texture_storage_2d, uniform_buffer},
+        binding_types::{storage_buffer, texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
         CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
         ImageSubresourceRange, PipelineCache, ShaderStages, ShaderType, StorageTextureAccess,
@@ -47,6 +50,7 @@ pub fn init_pathtracer_pipelines(
                 texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly),
                 uniform_buffer::<ViewUniform>(true),
                 uniform_buffer::<PathtracerLens>(false),
+                storage_buffer::<PathtracerOverruns>(false),
             ),
         ),
     );
@@ -71,6 +75,7 @@ pub fn pathtracer(
     view: ViewQuery<(
         &Pathtracer,
         &PathtracerAccumulationTexture,
+        &PathtracerStatus,
         &ExtractedCamera,
         &ViewTarget,
         &ViewUniformOffset,
@@ -83,8 +88,14 @@ pub fn pathtracer(
     render_queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
-    let (pathtracer_settings, accumulation_texture, camera, view_target, view_uniform_offset) =
-        view.into_inner();
+    let (
+        pathtracer_settings,
+        accumulation_texture,
+        status,
+        camera,
+        view_target,
+        view_uniform_offset,
+    ) = view.into_inner();
 
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
         return;
@@ -116,6 +127,7 @@ pub fn pathtracer(
             view_target.get_unsampled_color_attachment().view,
             view_uniforms_binding,
             lens_binding,
+            status.buffer().as_entire_binding(),
         )),
     );
 
@@ -129,6 +141,7 @@ pub fn pathtracer(
             &accumulation_texture.0.texture,
             &ImageSubresourceRange::default(),
         );
+        command_encoder.clear_buffer(status.buffer(), 0, None);
     }
 
     let time_span = diagnostics.time_span(command_encoder, "pathtracer");

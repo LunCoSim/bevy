@@ -3,6 +3,7 @@ mod assets;
 mod bind_group;
 mod instances;
 mod lights;
+mod media;
 mod tlas;
 mod tlas_build;
 
@@ -14,12 +15,14 @@ use self::instances::{
 };
 pub use self::lights::GpuLocalLight;
 use self::lights::LightState;
+use self::media::GpuMedia;
+pub use self::media::GpuMedium;
 use self::tlas::TlasState;
 pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
 use super::{
     blas::BlasManager,
-    extract::{ExtractedLocalLights, StandardMaterialAssets},
-    RaytracingMesh3d,
+    extract::{ExtractedLocalLights, ExtractedMedia, StandardMaterialAssets},
+    RaytracingMesh3d, RaytracingOrder,
 };
 use bevy_ecs::{
     entity::Entity,
@@ -58,6 +61,7 @@ pub struct RaytracingSceneBindings {
     bind_groups: BindGroupCacheState,
     environment_map_light_sampler: Sampler,
     environment_map_light_buffer: StorageBuffer<GpuEnvironmentMapLight>,
+    media_buffer: StorageBuffer<GpuMedia>,
 }
 
 impl RaytracingSceneBindings {
@@ -98,6 +102,7 @@ impl FromWorld for RaytracingSceneBindings {
                     sampler(SamplerBindingType::Filtering),
                     storage_buffer_read_only_sized(false, None),
                     storage_buffer_read_only_sized(false, None),
+                    storage_buffer_read_only::<GpuMedia>(false),
                 ),
             ),
         );
@@ -116,6 +121,9 @@ impl FromWorld for RaytracingSceneBindings {
         let mut environment_map_light_buffer = StorageBuffer::<GpuEnvironmentMapLight>::default();
         environment_map_light_buffer.set_label(Some("solari_environment_map_light"));
 
+        let mut media_buffer = StorageBuffer::<GpuMedia>::default();
+        media_buffer.set_label(Some("solari_media"));
+
         Self {
             bind_group: None,
             bind_group_layout,
@@ -126,6 +134,7 @@ impl FromWorld for RaytracingSceneBindings {
             bind_groups: BindGroupCacheState::new(render_device),
             environment_map_light_sampler,
             environment_map_light_buffer,
+            media_buffer,
         }
     }
 }
@@ -136,7 +145,11 @@ pub fn prepare_raytracing_scene_resources(
     changed_instances: Query<Entity, ChangedInstanceFilter>,
     mut removed_instances: RemovedComponents<RaytracingMesh3d>,
     directional_lights: Query<(Entity, &ExtractedDirectionalLight)>,
-    local_lights: Res<ExtractedLocalLights>,
+    (local_lights, light_order, media): (
+        Res<ExtractedLocalLights>,
+        Query<&RaytracingOrder>,
+        Res<ExtractedMedia>,
+    ),
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     mesh_allocator: Res<MeshAllocator>,
     blas_manager: Res<BlasManager>,
@@ -192,7 +205,14 @@ pub fn prepare_raytracing_scene_resources(
         ));
         local_lights = &[];
     }
-    bindings.lights.update(&directional_lights, local_lights);
+    bindings
+        .lights
+        .update(&directional_lights, local_lights, &light_order);
+
+    bindings.media_buffer.set(GpuMedia::new(&media.0));
+    bindings
+        .media_buffer
+        .write_buffer(&render_device, &render_queue);
 
     // Upload the above writes
     write_sparse_buffers(bindings, &render_device, &render_queue);

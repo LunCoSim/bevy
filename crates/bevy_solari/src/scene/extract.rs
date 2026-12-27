@@ -1,11 +1,15 @@
-use super::{binder::GpuLocalLight, RaytracingLight, RaytracingMesh3d, RaytracingSceneBindings};
+use super::{
+    binder::{GpuLocalLight, GpuMedium},
+    types::MAX_RAYTRACING_MEDIA,
+    RaytracingLight, RaytracingMedium, RaytracingMesh3d, RaytracingOrder, RaytracingSceneBindings,
+};
 use bevy_asset::{AssetEvent, AssetId, Assets, Handle};
 use bevy_camera::Camera;
 use bevy_ecs::{
     entity::Entity,
     lifecycle::RemovedComponents,
     message::MessageReader,
-    query::{Added, Changed, Or, With},
+    query::{Added, Changed, Or, With, Without},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
 };
@@ -19,7 +23,7 @@ use bevy_platform::collections::HashMap;
 use bevy_render::{sync_world::RenderEntity, Extract};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::once;
-use tracing::warn;
+use tracing::{error, warn};
 
 /// Creates or removes components in the render world related to raytracing instances.
 pub fn extract_raytracing_scene_structural(
@@ -156,7 +160,7 @@ pub fn extract_raytracing_material_assets(
     }
 }
 
-/// The point, spot and rectangle lights of the raytraced scene, by main world entity.
+/// The point, spot and rectangle lights of the raytraced scene, by render world entity.
 #[derive(Resource, Default)]
 pub struct ExtractedLocalLights(pub Vec<(Entity, GpuLocalLight)>);
 
@@ -169,7 +173,7 @@ pub fn extract_raytracing_local_lights(
     main_lights: Extract<
         Query<
             (
-                Entity,
+                RenderEntity,
                 &GlobalTransform,
                 Option<&PointLight>,
                 Option<&SpotLight>,
@@ -195,6 +199,69 @@ pub fn extract_raytracing_local_lights(
         if let Some(light) = light {
             local_lights.0.push((entity, light));
         }
+    }
+}
+
+/// Gives the render world the keys that order lights.
+pub fn extract_raytracing_order(
+    main_entities: Extract<
+        Query<
+            (RenderEntity, &RaytracingOrder),
+            Or<(Changed<RaytracingOrder>, Added<RenderEntity>)>,
+        >,
+    >,
+    mut removed: Extract<RemovedComponents<RaytracingOrder>>,
+    render_entities: Extract<Query<RenderEntity, Without<RaytracingOrder>>>,
+    mut commands: Commands,
+) {
+    for main_entity in removed.read() {
+        if let Ok(render_entity) = render_entities.get(main_entity) {
+            commands.entity(render_entity).remove::<RaytracingOrder>();
+        }
+    }
+    for (render_entity, order) in &main_entities {
+        commands.entity(render_entity).insert(order.clone());
+    }
+}
+
+/// The media of the raytraced scene, in the order of their [`RaytracingOrder`].
+#[derive(Resource, Default)]
+pub struct ExtractedMedia(pub Vec<GpuMedium>);
+
+/// Collects the media of the main world.
+pub fn extract_raytracing_media(
+    main_media: Extract<
+        Query<(
+            Entity,
+            &RaytracingMedium,
+            &GlobalTransform,
+            Option<&RaytracingOrder>,
+        )>,
+    >,
+    mut media: ResMut<ExtractedMedia>,
+) {
+    media.0.clear();
+    let mut sorted: Vec<_> = main_media.iter().collect();
+    sorted.sort_by_key(|(_, _, _, order)| (order.is_none(), order.map(|order| &order.0)));
+
+    for (entity, medium, transform, _) in sorted {
+        if let Err(problem) = medium.check(transform) {
+            once!(error!(
+                "The raytracing medium of {entity} is not traced: it {problem}"
+            ));
+            continue;
+        }
+        if medium.is_empty() {
+            continue;
+        }
+        if media.0.len() == MAX_RAYTRACING_MEDIA {
+            once!(error!(
+                "The raytraced scene has more than {MAX_RAYTRACING_MEDIA} media. The rest are not \
+                 traced."
+            ));
+            break;
+        }
+        media.0.push(GpuMedium::new(medium, transform));
     }
 }
 

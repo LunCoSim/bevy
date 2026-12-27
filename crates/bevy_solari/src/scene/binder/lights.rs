@@ -1,4 +1,5 @@
 use super::allocator::SlotAllocator;
+use crate::scene::RaytracingOrder;
 use bevy_color::{ColorToComponents, LinearRgba};
 use bevy_ecs::{
     entity::{Entity, EntityHashSet},
@@ -45,8 +46,24 @@ pub enum LightSourceId {
     EmissiveMesh(Entity),
     /// A render world entity.
     Directional(Entity),
-    /// A main world entity.
+    /// A render world entity.
     Local(Entity),
+}
+
+impl LightSourceId {
+    fn entity(&self) -> Entity {
+        let (Self::EmissiveMesh(entity) | Self::Directional(entity) | Self::Local(entity)) = *self;
+        entity
+    }
+
+    /// Orders the sources of one entity.
+    fn kind(&self) -> u32 {
+        match self {
+            Self::EmissiveMesh(_) => 0,
+            Self::Directional(_) => 1,
+            Self::Local(_) => 2,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -314,6 +331,7 @@ impl LightState {
         &mut self,
         directional_lights: &Query<(Entity, &ExtractedDirectionalLight)>,
         local_lights: &[(Entity, GpuLocalLight)],
+        order: &Query<&RaytracingOrder>,
     ) {
         // There are few enough directional lights to just walk them every frame
         let _span = info_span!("update_lights").entered();
@@ -343,6 +361,7 @@ impl LightState {
         }
 
         self.update_local_lights(local_lights);
+        self.sort(|entity| order.get(entity).ok().map(|order| order.0.as_str()));
         self.mark_empty_sources();
 
         self.write_light_id_translations();
@@ -374,6 +393,37 @@ impl LightState {
         for entity in stale {
             self.local_slots.remove(&entity);
             self.remove_light(LightSourceId::Local(entity));
+        }
+    }
+
+    /// Puts the sources in the order of their keys, those without one last. The random number that
+    /// picks a light picks an index, so the order decides the noise of a picture.
+    fn sort<'a>(&mut self, key: impl Fn(Entity) -> Option<&'a str>) {
+        let keys: Vec<_> = self
+            .index
+            .ids
+            .iter()
+            .map(|id| match key(id.entity()) {
+                Some(key) => (false, key, id.kind()),
+                None => (true, "", 0),
+            })
+            .collect();
+        if keys.is_sorted() {
+            return;
+        }
+
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&index| keys[index]);
+        let sorted: Vec<_> = order
+            .into_iter()
+            .map(|index| (self.index.ids[index], self.sources.get(index as u32)))
+            .collect();
+        for (index, (id, source)) in sorted.into_iter().enumerate() {
+            self.index.ids[index] = id;
+            if self.index.indices.insert(id, index as u32) != Some(index as u32) {
+                self.index.changed.insert(id);
+            }
+            self.sources.grow_and_set(index as u32, source);
         }
     }
 
@@ -561,6 +611,50 @@ mod tests {
         lights.mark_empty_sources();
         assert!(lights.index.is_empty());
         assert_eq!(lights.sources.get(0).kind, LIGHT_SOURCE_KIND_NONE);
+    }
+
+    #[test]
+    fn sources_stand_in_the_order_of_their_keys() {
+        let [a, b, c, unnamed] =
+            [1, 2, 3, 4].map(|index| Entity::from_raw_u32(index).expect("a valid index"));
+        let key = |entity: Entity| {
+            [(a, "/World/a"), (b, "/World/b"), (c, "/World/c")]
+                .into_iter()
+                .find_map(|(known, key)| (known == entity).then_some(key))
+        };
+        let light = |intensity: f32| {
+            GpuLocalLight::point(
+                &PointLight {
+                    intensity,
+                    ..Default::default()
+                },
+                &GlobalTransform::IDENTITY,
+            )
+        };
+        let expected = [a, b, c, unnamed].map(LightSourceId::Local);
+
+        for arrival in [[c, unnamed, a, b], [unnamed, b, c, a]] {
+            let mut lights = LightState::new();
+            let local: Vec<_> = arrival
+                .iter()
+                .enumerate()
+                .map(|(index, &entity)| (entity, light(index as f32 + 1.0)))
+                .collect();
+            lights.update_local_lights(&local);
+            lights.sort(key);
+            assert!(lights.index.ids == expected);
+
+            // Every source still leads to the light of its entity
+            for (index, id) in expected.iter().enumerate() {
+                assert_eq!(lights.index.get(id), Some(index as u32));
+                let slot = lights.sources.get(index as u32).id;
+                let (_, light) = local
+                    .iter()
+                    .find(|(entity, _)| *entity == id.entity())
+                    .unwrap();
+                assert!(lights.local_lights.get(slot) == *light);
+            }
+        }
     }
 
     #[test]

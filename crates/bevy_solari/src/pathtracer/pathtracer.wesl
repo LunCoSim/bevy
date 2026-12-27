@@ -3,7 +3,8 @@ import bevy_pbr::render::utils::{rand_f, rand_u, rand_vec2f};
 import bevy_render::view::View;
 import package::scene::brdf::{evaluate_brdf, evaluate_and_sample_brdf, brdf_pdf, F_AB};
 import package::scene::sampling::{sample_random_light, random_emissive_light_pdf, power_heuristic, sample_environment_map_light};
-import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
+import package::scene::media::{sample_media, phase_function, sample_phase_function, NO_MEDIUM};
+import package::scene::bindings::{trace_ray, resolve_ray_hit_full, media, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 
 enable wgpu_ray_query;
 
@@ -22,6 +23,12 @@ struct Lens {
     focus_distance: f32,
 }
 @group(1) @binding(3) var<uniform> lens: Lens;
+
+/// What the paths since the last reset could not finish. `PathtracerOverruns` in `prepare.rs`.
+struct Status {
+    passed_backs: atomic<u32>,
+}
+@group(1) @binding(4) var<storage, read_write> status: Status;
 
 @compute @workgroup_size(8, 8, 1)
 fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -71,6 +78,40 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // The counter bounds the loop for every input, also for one that is not a number
     for (var path_event = 0u; path_event < MAX_PATH_EVENTS; path_event++) {
         let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
+
+        if media.count > 0u {
+            let surface_distance = select(RAY_T_MAX, ray.t, ray.kind != RAY_QUERY_INTERSECTION_NONE);
+            let segment = sample_media(ray_origin, ray_direction, surface_distance, &rng);
+            // No other technique samples this light, so it has the full weight
+            radiance += throughput * segment.emission;
+
+            if segment.medium != NO_MEDIUM {
+                let medium = media.items[segment.medium];
+                ray_origin += ray_direction * segment.distance;
+                throughput *= medium.albedo;
+
+                let direct_lighting = sample_random_light(ray_origin, ray_direction, &rng);
+                let phase = phase_function(medium.asymmetry, dot(ray_direction, direct_lighting.wi));
+                var mis_weight = 1.0;
+                if direct_lighting.brdf_rays_can_hit {
+                    mis_weight = power_heuristic(1.0 / direct_lighting.inverse_solid_angle_pdf, phase);
+                }
+                radiance += mis_weight * throughput * direct_lighting.radiance * direct_lighting.inverse_pdf * phase;
+
+                // The phase function is sampled exactly, so the throughput keeps its value
+                let next_direction = sample_phase_function(medium.asymmetry, ray_direction, &rng);
+                p_bounce = phase_function(medium.asymmetry, dot(ray_direction, next_direction));
+                ray_direction = next_direction;
+                // There is no surface here that the ray could meet again
+                ray_t_min = 0.0;
+
+                let rr = min(saturate(luminance(throughput)), 0.95);
+                if !(rand_f(&rng) < rr) { break; }
+                throughput /= rr;
+                continue;
+            }
+        }
+
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
             var ray_hit = resolve_ray_hit_full(ray);
             let wo = -ray_direction;
@@ -83,7 +124,10 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 ray_origin = ray_hit.world_position + ray_hit.face_world_normal * ray_hit.ray_offset;
                 ray_t_min = RAY_T_MIN;
                 passed_backs++;
-                if passed_backs > MAX_PASSED_BACKS { break; }
+                if passed_backs > MAX_PASSED_BACKS {
+                    atomicAdd(&status.passed_backs, 1u);
+                    break;
+                }
                 continue;
             }
             // The side the ray arrives at, and the shading normal on that side. Near a silhouette a
