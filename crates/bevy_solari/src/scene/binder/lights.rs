@@ -1,5 +1,5 @@
-use super::allocator::SlotAllocator;
-use crate::scene::RaytracingOrder;
+use super::{allocator::SlotAllocator, media::GpuMedium};
+use crate::scene::{RaytracingOrder, MAX_RAYTRACING_MEDIA};
 use bevy_color::{ColorToComponents, LinearRgba};
 use bevy_ecs::{
     entity::{Entity, EntityHashSet},
@@ -28,6 +28,7 @@ const LIGHT_SOURCE_KIND_DIRECTIONAL: u32 = 1;
 const LIGHT_SOURCE_KIND_LOCAL_SPHERE: u32 = 3;
 const LIGHT_SOURCE_KIND_LOCAL_RECT: u32 = 5;
 const LIGHT_SOURCE_KIND_NONE: u32 = 7;
+const LIGHT_SOURCE_KIND_MEDIUM: u32 = 9;
 
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
@@ -48,20 +49,27 @@ pub enum LightSourceId {
     Directional(Entity),
     /// A render world entity.
     Local(Entity),
+    /// The place in the list of media, which is in the order of their keys.
+    Medium(u32),
 }
 
 impl LightSourceId {
-    fn entity(&self) -> Entity {
-        let (Self::EmissiveMesh(entity) | Self::Directional(entity) | Self::Local(entity)) = *self;
-        entity
+    fn entity(&self) -> Option<Entity> {
+        match *self {
+            Self::EmissiveMesh(entity) | Self::Directional(entity) | Self::Local(entity) => {
+                Some(entity)
+            }
+            Self::Medium(_) => None,
+        }
     }
 
-    /// Orders the sources of one entity.
-    fn kind(&self) -> u32 {
-        match self {
+    /// Orders the sources of one entity, and the media.
+    fn rank(&self) -> u32 {
+        match *self {
             Self::EmissiveMesh(_) => 0,
             Self::Directional(_) => 1,
             Self::Local(_) => 2,
+            Self::Medium(index) => index,
         }
     }
 }
@@ -153,6 +161,13 @@ impl GpuLightSource {
                 LIGHT_SOURCE_KIND_LOCAL_SPHERE
             },
             id: local_light_id,
+        }
+    }
+
+    fn new_medium(index: u32) -> GpuLightSource {
+        Self {
+            kind: LIGHT_SOURCE_KIND_MEDIUM,
+            id: index,
         }
     }
 }
@@ -331,6 +346,7 @@ impl LightState {
         &mut self,
         directional_lights: &Query<(Entity, &ExtractedDirectionalLight)>,
         local_lights: &[(Entity, GpuLocalLight)],
+        media: &[GpuMedium],
         order: &Query<&RaytracingOrder>,
     ) {
         // There are few enough directional lights to just walk them every frame
@@ -361,6 +377,7 @@ impl LightState {
         }
 
         self.update_local_lights(local_lights);
+        self.update_media(media);
         self.sort(|entity| order.get(entity).ok().map(|order| order.0.as_str()));
         self.mark_empty_sources();
 
@@ -396,16 +413,30 @@ impl LightState {
         }
     }
 
-    /// Puts the sources in the order of their keys, those without one last. The random number that
+    fn update_media(&mut self, media: &[GpuMedium]) {
+        for index in 0..MAX_RAYTRACING_MEDIA {
+            let id = LightSourceId::Medium(index as u32);
+            if media.get(index).is_some_and(GpuMedium::is_light) {
+                self.add_light(id, GpuLightSource::new_medium(index as u32));
+            } else {
+                self.remove_light(id);
+            }
+        }
+    }
+
+    /// Puts the sources in the order of their keys, then those without one, then the media. The random number that
     /// picks a light picks an index, so the order decides the noise of a picture.
     fn sort<'a>(&mut self, key: impl Fn(Entity) -> Option<&'a str>) {
         let keys: Vec<_> = self
             .index
             .ids
             .iter()
-            .map(|id| match key(id.entity()) {
-                Some(key) => (false, key, id.kind()),
-                None => (true, "", 0),
+            .map(|id| match id.entity() {
+                Some(entity) => match key(entity) {
+                    Some(key) => (0, key, id.rank()),
+                    None => (1, "", 0),
+                },
+                None => (2, "", id.rank()),
             })
             .collect();
         if keys.is_sorted() {
@@ -513,6 +544,7 @@ impl LightState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::{RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape};
     use bevy_color::Color;
     use bevy_transform::components::Transform;
     use core::mem::offset_of;
@@ -614,6 +646,55 @@ mod tests {
     }
 
     #[test]
+    fn media_that_are_lights_stand_after_the_others_in_their_own_order() {
+        let entity = Entity::from_raw_u32(1).expect("a valid index");
+        let lamp = GpuLocalLight::point(&PointLight::default(), &GlobalTransform::IDENTITY);
+        let medium = |sampled_as_light| {
+            GpuMedium::new(
+                &RaytracingMedium {
+                    shape: RaytracingMediumShape::Sphere { radius: 1.0 },
+                    content: RaytracingMediumContent::Even {
+                        extinction: 0.0,
+                        albedo: Vec3::ONE,
+                        asymmetry: 0.0,
+                        emission: Vec3::ONE,
+                    },
+                    sampled_as_light,
+                },
+                &GlobalTransform::IDENTITY,
+            )
+        };
+        let mut lights = LightState::new();
+        let mut sources = |local: &[(Entity, GpuLocalLight)], media: &[GpuMedium]| {
+            lights.update_local_lights(local);
+            lights.update_media(media);
+            lights.sort(|_| None);
+            lights.mark_empty_sources();
+            (0..lights.index.len().max(1) as u32)
+                .map(|index| {
+                    let source = lights.sources.get(index);
+                    (source.kind, source.id)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let media = [medium(true), medium(false), medium(true)];
+        assert_eq!(
+            sources(&[], &media),
+            [(LIGHT_SOURCE_KIND_MEDIUM, 0), (LIGHT_SOURCE_KIND_MEDIUM, 2)]
+        );
+        assert_eq!(
+            sources(&[(entity, lamp)], &media),
+            [
+                (LIGHT_SOURCE_KIND_LOCAL_SPHERE, 0),
+                (LIGHT_SOURCE_KIND_MEDIUM, 0),
+                (LIGHT_SOURCE_KIND_MEDIUM, 2)
+            ]
+        );
+        assert_eq!(sources(&[], &media[1..2]), [(LIGHT_SOURCE_KIND_NONE, 0)]);
+    }
+
+    #[test]
     fn sources_stand_in_the_order_of_their_keys() {
         let [a, b, c, unnamed] =
             [1, 2, 3, 4].map(|index| Entity::from_raw_u32(index).expect("a valid index"));
@@ -650,7 +731,7 @@ mod tests {
                 let slot = lights.sources.get(index as u32).id;
                 let (_, light) = local
                     .iter()
-                    .find(|(entity, _)| *entity == id.entity())
+                    .find(|(entity, _)| Some(*entity) == id.entity())
                     .unwrap();
                 assert!(lights.local_lights.get(slot) == *light);
             }

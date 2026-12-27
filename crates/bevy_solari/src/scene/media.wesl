@@ -1,6 +1,6 @@
 import bevy_pbr::render::utils::{rand_f, rand_vec2f};
 import bevy_render::maths::{PI, PI_2, orthonormalize};
-import package::scene::bindings::{media, Medium, MediumSample, MAX_MEDIA, MEDIUM_KIND_EVEN, MEDIUM_SHAPE_SPHERE, MEDIUM_SHAPE_CYLINDER};
+import package::scene::bindings::{media, light_sources, RAY_T_MAX, Medium, MediumSample, MAX_MEDIA, MEDIUM_KIND_EVEN, MEDIUM_SHAPE_SPHERE, MEDIUM_SHAPE_CYLINDER};
 import package::scene::media_fields::{medium_field, medium_majorant};
 
 enable wgpu_ray_query;
@@ -68,7 +68,11 @@ struct FieldRay {
 ///
 /// Each medium draws its own free flight and the nearest collision wins. The emission is that of the
 /// path up to the collision: its mean over all flights is the emission dimmed by the media before it.
-fn sample_media(origin: vec3<f32>, direction: vec3<f32>, end: f32, emission_points: u32, rng: ptr<function, u32>) -> MediaSegment {
+///
+/// `direction_pdf` is the density per steradian with which a scattering at `origin` chose the
+/// direction, or 0 for a ray of the camera. The emission of a medium that is a light source is
+/// weighted with it, because `sample_medium_light` finds the same light.
+fn sample_media(origin: vec3<f32>, direction: vec3<f32>, end: f32, direction_pdf: f32, emission_points: u32, rng: ptr<function, u32>) -> MediaSegment {
     var segment = MediaSegment(end, NO_MEDIUM, 0.0, vec3(0.0), vec3(0.0));
     var intervals: array<vec2<f32>, MAX_MEDIA>;
 
@@ -103,13 +107,72 @@ fn sample_media(origin: vec3<f32>, direction: vec3<f32>, end: f32, emission_poin
         if i >= media.count { break; }
         let inside = vec2(intervals[i].x, min(intervals[i].y, segment.distance));
         if !(inside.y > inside.x) { continue; }
+        let weight = gathered_emission_weight(i, origin, direction, direction_pdf);
         if media.items[i].kind == MEDIUM_KIND_EVEN {
-            segment.emission += media.items[i].emission * (inside.y - inside.x);
+            segment.emission += weight * media.items[i].emission * (inside.y - inside.x);
         } else {
-            segment.emission += field_emission(field_ray(i, origin, direction, inside), emission_points, rng);
+            segment.emission += weight * field_emission(field_ray(i, origin, direction, inside), emission_points, rng);
         }
     }
     return segment;
+}
+
+// A medium that is a light source is sampled through a point chosen evenly in its bound. The ray
+// goes on through the whole bound, so the light has no 1 / distance^2, and the density of the ray's
+// direction is the volume that a cone about it cuts out of the bound: the integral of t^2 / volume
+// over the interval inside. This holds for a position inside the bound too.
+
+/// The part of the emission of medium `i` on a ray that counts, where the ray was not aimed at it.
+/// The power heuristic, as `power_heuristic(direction_pdf, light density)`. The light samples have
+/// the rest.
+fn gathered_emission_weight(i: u32, origin: vec3<f32>, direction: vec3<f32>, direction_pdf: f32) -> f32 {
+    if !(direction_pdf > 0.0) || media.items[i].light_volume == 0.0 { return 1.0; }
+    let interval = medium_interval(media.items[i], origin, direction, RAY_T_MAX);
+    let light_pdf = medium_light_pdf(i, interval) / f32(arrayLength(&light_sources));
+    let ratio = light_pdf / direction_pdf;
+    return 1.0 / (1.0 + ratio * ratio);
+}
+
+/// The density per steradian of a direction from `medium_light_direction`, once medium `i` is
+/// chosen. `interval` is where the ray is inside the bound, whatever surface stands before it.
+fn medium_light_pdf(i: u32, interval: vec2<f32>) -> f32 {
+    let t2 = interval.x * interval.x + interval.x * interval.y + interval.y * interval.y;
+    return (interval.y - interval.x) * t2 / (3.0 * media.items[i].light_volume);
+}
+
+/// The direction from `origin` to a point chosen evenly in the bound of medium `i`.
+fn medium_light_direction(i: u32, origin: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
+    let medium = media.items[i];
+    let random = rand_vec2f(rng);
+    let along = 2.0 * rand_f(rng) - 1.0;
+    let phi = PI_2 * random.x;
+
+    var point: vec3<f32>;
+    if medium.shape == MEDIUM_SHAPE_SPHERE {
+        let radius = pow(random.y, 1.0 / 3.0);
+        let ring = radius * sqrt(max(1.0 - along * along, 0.0));
+        point = vec3(ring * cos(phi), radius * along, ring * sin(phi));
+    } else if medium.shape == MEDIUM_SHAPE_CYLINDER {
+        let ring = sqrt(random.y);
+        point = vec3(ring * cos(phi), along, ring * sin(phi));
+    } else {
+        point = vec3(2.0 * random - 1.0, along);
+    }
+    return normalize(medium.center - origin + from_unit(medium, point));
+}
+
+/// The light of medium `i` alone that arrives at `origin` from the part `interval` of a ray: its
+/// emission at one random point, dimmed by all media on the way.
+fn medium_light_radiance(i: u32, origin: vec3<f32>, direction: vec3<f32>, interval: vec2<f32>, rng: ptr<function, u32>) -> vec3<f32> {
+    let chord = interval.y - interval.x;
+    if !(chord > 0.0) || field_evaluations_spent() { return vec3(0.0); }
+    let travelled = rand_f(rng) * chord;
+    var emission = media.items[i].emission;
+    if media.items[i].kind != MEDIUM_KIND_EVEN {
+        emission = evaluate_field(field_ray(i, origin, direction, interval), travelled).emission;
+    }
+    if !any(emission > vec3(0.0)) { return vec3(0.0); }
+    return emission * chord * media_transmittance(origin, direction, interval.x + travelled, rng);
 }
 
 /// The part of the light that all media let through over `distance` metres from `origin`. Exact for
@@ -237,6 +300,14 @@ fn are_numbers(value: vec3<f32>) -> bool {
 /// A vector of the world in the space of the unit shape.
 fn to_unit(medium: Medium, vector: vec3<f32>) -> vec3<f32> {
     return vec3(dot(medium.unit_from_world_x, vector), dot(medium.unit_from_world_y, vector), dot(medium.unit_from_world_z, vector));
+}
+
+/// A vector in the space of the unit shape, in the world: the inverse of `to_unit`.
+fn from_unit(medium: Medium, vector: vec3<f32>) -> vec3<f32> {
+    let x = cross(medium.unit_from_world_y, medium.unit_from_world_z);
+    let y = cross(medium.unit_from_world_z, medium.unit_from_world_x);
+    let z = cross(medium.unit_from_world_x, medium.unit_from_world_y);
+    return (vector.x * x + vector.y * y + vector.z * z) / dot(medium.unit_from_world_x, x);
 }
 
 /// The part of the ray from 0 to `end` that lies in the bound, or two equal numbers.

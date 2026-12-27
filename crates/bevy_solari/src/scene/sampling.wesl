@@ -1,8 +1,8 @@
 import bevy_pbr::render::pbr_lighting::D_GGX;
 import bevy_pbr::render::utils::{rand_vec2f, rand_u, rand_range_u};
 import bevy_render::maths::{PI_2, orthonormalize};
-import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
-import package::scene::media::media_transmittance;
+import package::scene::bindings::{trace_ray, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, LIGHT_SOURCE_KIND_MEDIUM, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::media::{media_transmittance, medium_interval, medium_light_direction, medium_light_pdf, medium_light_radiance};
 
 enable wgpu_ray_query;
 
@@ -136,6 +136,9 @@ fn sample_random_light(ray_origin: vec3<f32>, origin_world_normal: vec3<f32>, rn
     if light_source.kind == LIGHT_SOURCE_KIND_LOCAL_RECT {
         return sample_local_rect(local_lights[light_source.id], f32(light_count), ray_origin, rng);
     }
+    if light_source.kind == LIGHT_SOURCE_KIND_MEDIUM {
+        return sample_medium_light(light_source.id, f32(light_count), ray_origin, rng);
+    }
 
     let sample = generate_light_sample(light_id, light_source, light_count, rng);
     var light_contribution = calculate_resolved_light_contribution(sample.resolved_light_sample, ray_origin, origin_world_normal);
@@ -241,6 +244,26 @@ fn sample_local_rect(light: LocalLight, light_count: f32, ray_origin: vec3<f32>,
     radiance *= local_light_visibility(ray_origin, wi, light_distance, light);
     if media.count > 0u && any(radiance > vec3(0.0)) { radiance *= media_transmittance(ray_origin, wi, light_distance, rng); }
     return LightContribution(radiance, inverse_pdf, inverse_pdf * area_to_solid_angle, wi, false);
+}
+
+/// The emission of medium `i`, over the solid angle that its bound covers. A scattered ray finds the
+/// same light, and `sample_media` gives it the other part of the weight.
+fn sample_medium_light(i: u32, light_count: f32, ray_origin: vec3<f32>, rng: ptr<function, u32>) -> LightContribution {
+    let wi = medium_light_direction(i, ray_origin, rng);
+    var interval = medium_interval(media.items[i], ray_origin, wi, RAY_T_MAX);
+    let pdf = medium_light_pdf(i, interval);
+    // Zero where the rounding puts the ray beside the bound. Also ends here when it is not a number
+    if !(pdf > 0.0) {
+        return LightContribution(vec3(0.0), 0.0, 0.0, wi, false);
+    }
+
+    let ray_hit = trace_ray(ray_origin, wi, RAY_T_MIN, interval.y, RAY_FLAG_NONE);
+    if ray_hit.kind != RAY_QUERY_INTERSECTION_NONE {
+        interval.y = ray_hit.t;
+    }
+    let radiance = medium_light_radiance(i, ray_origin, wi, interval, rng);
+    let inverse_pdf = light_count / pdf;
+    return LightContribution(radiance, inverse_pdf, inverse_pdf, wi, true);
 }
 
 fn random_emissive_light_pdf(hit: ResolvedRayHitFull, ray_distance: f32, NdotV: f32) -> f32 {

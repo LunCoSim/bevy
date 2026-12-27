@@ -111,6 +111,13 @@ pub enum RaytracingMediumContent {
 pub struct RaytracingMedium {
     pub shape: RaytracingMediumShape,
     pub content: RaytracingMediumContent,
+    /// Rays are sent toward the medium for its emission, as toward a lamp.
+    ///
+    /// The picture has the same mean either way, because a ray that crosses the medium by chance
+    /// gathers the same light. A flame that is small as seen from what it lights has far less noise
+    /// with this. It costs a part of the light samples, so a medium that emits little is better
+    /// without.
+    pub sampled_as_light: bool,
 }
 
 /// The number of four-word vectors in the parameters of a [`RaytracingMediumContent::Field`].

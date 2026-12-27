@@ -92,8 +92,7 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if media.count > 0u {
             let surface_distance = select(RAY_T_MAX, ray.t, ray.kind != RAY_QUERY_INTERSECTION_NONE);
             let emission_points = select(BOUNCE_EMISSION_POINTS, CAMERA_EMISSION_POINTS, p_bounce == 0.0);
-            let segment = sample_media(ray_origin, ray_direction, surface_distance, emission_points, &rng);
-            // No other technique samples this light, so it has the full weight
+            let segment = sample_media(ray_origin, ray_direction, surface_distance, p_bounce, emission_points, &rng);
             radiance += throughput * segment.emission;
             if field_evaluations_spent() { break; }
 

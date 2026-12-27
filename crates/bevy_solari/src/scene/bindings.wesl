@@ -72,6 +72,7 @@ const LIGHT_SOURCE_KIND_DIRECTIONAL = 1u;
 const LIGHT_SOURCE_KIND_LOCAL_SPHERE = 3u; // point and spot lights
 const LIGHT_SOURCE_KIND_LOCAL_RECT = 5u;
 const LIGHT_SOURCE_KIND_NONE = 7u; // the one element of a scene without lights
+const LIGHT_SOURCE_KIND_MEDIUM = 9u; // `id` is a place in `media.items`
 
 struct DirectionalLight {
     direction_to_light: vec3<f32>,
@@ -150,6 +151,8 @@ struct Medium {
     center: vec3<f32>,
     kind: u32,
     albedo: vec3<f32>,
+    /// The volume of the bound in the world, in m3, if the medium is one of `light_sources`, else 0
+    light_volume: f32,
     /// cd/m2 per metre of path
     emission: vec3<f32>,
     /// Half the size of the bound along its local axes, in local metres

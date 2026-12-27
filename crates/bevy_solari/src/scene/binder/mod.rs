@@ -210,6 +210,13 @@ pub fn prepare_raytracing_scene_resources(
 
     // Update the light set, now that emissive instances are resolved
     let mut local_lights = local_lights.0.as_slice();
+    let mut gpu_media = media.media.clone();
+    if needs_previous_frame_data {
+        // The realtime passes cannot pack a medium. Scattered rays still find its light
+        for medium in &mut gpu_media {
+            *medium = medium.without_light();
+        }
+    }
     if needs_previous_frame_data && !local_lights.is_empty() {
         // The realtime passes share the light array and cannot pack these kinds
         once!(warn!(
@@ -220,9 +227,9 @@ pub fn prepare_raytracing_scene_resources(
     }
     bindings
         .lights
-        .update(&directional_lights, local_lights, &light_order);
+        .update(&directional_lights, local_lights, &gpu_media, &light_order);
 
-    bindings.media_buffer.set(GpuMedia::new(&media.media));
+    bindings.media_buffer.set(GpuMedia::new(&gpu_media));
     bindings
         .media_buffer
         .write_buffer(&render_device, &render_queue);

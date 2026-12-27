@@ -5,6 +5,7 @@ use crate::scene::{
 use bevy_math::{DMat3, DVec3, UVec4, Vec3};
 use bevy_render::render_resource::ShaderType;
 use bevy_transform::components::GlobalTransform;
+use core::f64::consts::PI;
 
 // The shapes of `Medium` in `bindings.wesl`.
 const MEDIUM_SHAPE_SPHERE: u32 = 0;
@@ -30,6 +31,7 @@ pub struct GpuMedium {
     center: Vec3,
     kind: u32,
     albedo: Vec3,
+    light_volume: f32,
     emission: Vec3,
     half_size: Vec3,
 }
@@ -177,9 +179,42 @@ impl RaytracingMedium {
             RaytracingMediumContent::Field { .. } => false,
         }
     }
+
+    /// The volume of the bound in the world if the medium is a light source, else 0.
+    fn light_volume(&self, transform: &GlobalTransform) -> f32 {
+        let dark = matches!(
+            self.content,
+            RaytracingMediumContent::Even { emission, .. } if emission == Vec3::ZERO
+        );
+        if !self.sampled_as_light || dark {
+            return 0.0;
+        }
+        let unit_volume = match self.shape {
+            RaytracingMediumShape::Sphere { .. } => 4.0 / 3.0 * PI,
+            RaytracingMediumShape::Cylinder { .. } => 2.0 * PI,
+            RaytracingMediumShape::Cuboid { .. } => 8.0,
+        };
+        let volume = unit_volume * self.world_from_unit(transform).determinant().abs();
+        // Without a density the light would be lost. Scattered rays find it without one
+        let volume = volume as f32;
+        if volume.is_normal() { volume } else { 0.0 }
+    }
 }
 
 impl GpuMedium {
+    /// Whether rays are sent toward this medium for its light.
+    pub fn is_light(&self) -> bool {
+        self.light_volume > 0.0
+    }
+
+    /// The same medium, whose light only scattered rays find.
+    pub fn without_light(self) -> Self {
+        Self {
+            light_volume: 0.0,
+            ..self
+        }
+    }
+
     /// The GPU form of a medium that passed [`RaytracingMedium::check`].
     pub fn new(medium: &RaytracingMedium, transform: &GlobalTransform) -> Self {
         let (shape, half) = medium.shape.unit_shape();
@@ -192,6 +227,7 @@ impl GpuMedium {
             unit_from_world_z: rows.z_axis.as_vec3(),
             center: transform.translation(),
             half_size: half.as_vec3(),
+            light_volume: medium.light_volume(transform),
             ..Self::default()
         };
         match medium.content {
@@ -234,6 +270,7 @@ mod tests {
                 asymmetry,
                 emission,
             },
+            sampled_as_light: false,
         }
     }
 
@@ -251,6 +288,7 @@ mod tests {
                 kind,
                 parameters: [UVec4::splat(7); MEDIUM_PARAMETER_VECTORS],
             },
+            sampled_as_light: false,
         }
     }
 
@@ -275,6 +313,7 @@ mod tests {
             center: Vec3::new(13.0, 14.0, 15.0),
             kind: 16,
             albedo: Vec3::new(17.0, 18.0, 19.0),
+            light_volume: 20.0,
             emission: Vec3::new(21.0, 22.0, 23.0),
             half_size: Vec3::new(25.0, 26.0, 27.0),
         };
@@ -292,8 +331,8 @@ mod tests {
         };
         assert_eq!(word(0), 1, "count");
         for index in 1..=28_usize {
-            // The words after the last three vectors are padding
-            if [20, 24, 28].contains(&index) {
+            // The words after the last two vectors are padding
+            if [24, 28].contains(&index) {
                 continue;
             }
             let value = word(3 + index);
@@ -381,6 +420,42 @@ mod tests {
         assert!(!even(0.25, ALBEDO, 0.5, Vec3::ZERO).is_empty());
         assert!(even(0.0, ALBEDO, 0.5, Vec3::ZERO).is_empty());
         assert!(!field(1).is_empty());
+    }
+
+    #[test]
+    fn only_a_marked_medium_that_glows_is_a_light() {
+        let marked = |medium: RaytracingMedium| RaytracingMedium {
+            sampled_as_light: true,
+            ..medium
+        };
+        // Mirrored and stretched to 1 x 3 x 2
+        let transform = GlobalTransform::from(Transform {
+            rotation: Quat::from_rotation_z(0.4),
+            scale: Vec3::new(-1.0, 3.0, 2.0),
+            ..Default::default()
+        });
+        let volume = |medium: RaytracingMedium| {
+            let gpu = GpuMedium::new(&medium, &transform);
+            assert_eq!(gpu.is_light(), gpu.light_volume > 0.0);
+            assert!(!gpu.without_light().is_light());
+            f64::from(gpu.light_volume)
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-5 * b;
+
+        assert_eq!(volume(fog(BALL)), 0.0);
+        assert_eq!(volume(marked(even(0.25, ALBEDO, 0.5, Vec3::ZERO))), 0.0);
+        // What a function emits is known only on the GPU
+        assert!(volume(marked(field(1))) > 0.0);
+
+        assert!(close(volume(marked(fog(BALL))), 6.0 * 4.0 / 3.0 * PI * 8.0));
+        let can = RaytracingMediumShape::Cylinder {
+            radius: 2.0,
+            half_height: 3.0,
+        };
+        assert!(close(volume(marked(fog(can))), 6.0 * PI * 4.0 * 6.0));
+        let half_size = Vec3::new(1.0, 2.0, 3.0);
+        let cuboid = RaytracingMediumShape::Cuboid { half_size };
+        assert!(close(volume(marked(fog(cuboid))), 6.0 * 48.0));
     }
 
     #[test]
