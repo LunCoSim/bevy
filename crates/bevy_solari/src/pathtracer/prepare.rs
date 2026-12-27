@@ -63,7 +63,7 @@ pub struct MediumOverruns {
     pub above_majorant: u32,
     /// Got a majorant or a sample that is not a number or outside its range.
     pub invalid_samples: u32,
-    /// Crossed a majorant times a length above 128, which is not traced.
+    /// Crossed a majorant times a length above 256, which is not traced.
     pub too_thick: u32,
 }
 

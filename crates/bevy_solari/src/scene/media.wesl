@@ -17,10 +17,11 @@ enable wgpu_ray_query;
 const NO_MEDIUM = 0xFFFFFFFFu;
 
 // The mean number of steps is the majorant times the length, so a path through the largest optical
-// depth has 128 of them, and more than 256 with a chance below 1e-21.
-const MAX_MAJORANT_DEPTH = 128.0;
-const MAX_TRACKING_STEPS = 256u;
-// Calls of `medium_field` in one path.
+// depth has 256 of them, and more than 512 with a chance below 1e-44.
+const MAX_MAJORANT_DEPTH = 256.0;
+const MAX_TRACKING_STEPS = 512u;
+// Calls of `medium_field` in one path: sixteen rays through the largest optical depth. A path that
+// scatters often in a dense medium starts most of its rays inside it, and spends a few hundred.
 const MAX_FIELD_EVALUATIONS = 4096u;
 // Points at which a camera ray, and every later one, reads the emission of a medium.
 const CAMERA_EMISSION_POINTS = 4u;
