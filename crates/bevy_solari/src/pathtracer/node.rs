@@ -1,19 +1,31 @@
-use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
+use super::{
+    prepare::{PathtracerAccumulationTexture, PathtracerOverruns, PathtracerStatus},
+    Pathtracer,
+};
 use crate::scene::RaytracingSceneBindings;
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
 use bevy_render::{
     camera::ExtractedCamera,
+    diagnostic::RecordDiagnostics as _,
     render_resource::{
-        binding_types::{texture_storage_2d, uniform_buffer},
+        binding_types::{storage_buffer, texture_storage_2d, uniform_buffer},
         BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
         CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
-        ImageSubresourceRange, PipelineCache, ShaderStages, StorageTextureAccess, TextureFormat,
+        ImageSubresourceRange, PipelineCache, ShaderStages, ShaderType, StorageTextureAccess,
+        TextureFormat, UniformBuffer,
     },
-    renderer::{RenderContext, RenderDevice, ViewQuery},
+    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_utils::default;
+
+/// The camera's lens as the shader reads it.
+#[derive(ShaderType)]
+struct PathtracerLens {
+    aperture_radius: f32,
+    focus_distance: f32,
+}
 
 /// Resource holding the pathtracer pipeline configuration.
 #[derive(Resource)]
@@ -37,6 +49,8 @@ pub fn init_pathtracer_pipelines(
                 texture_storage_2d(TextureFormat::Rgba32Float, StorageTextureAccess::ReadWrite),
                 texture_storage_2d(TextureFormat::Rgba16Float, StorageTextureAccess::WriteOnly),
                 uniform_buffer::<ViewUniform>(true),
+                uniform_buffer::<PathtracerLens>(false),
+                storage_buffer::<PathtracerOverruns>(false),
             ),
         ),
     );
@@ -61,6 +75,7 @@ pub fn pathtracer(
     view: ViewQuery<(
         &Pathtracer,
         &PathtracerAccumulationTexture,
+        &PathtracerStatus,
         &ExtractedCamera,
         &ViewTarget,
         &ViewUniformOffset,
@@ -70,10 +85,18 @@ pub fn pathtracer(
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
-    let (pathtracer_settings, accumulation_texture, camera, view_target, view_uniform_offset) =
-        view.into_inner();
+    let (
+        pathtracer_settings,
+        accumulation_texture,
+        status,
+        camera,
+        view_target,
+        view_uniform_offset,
+    ) = view.into_inner();
+    status.request_reset(pathtracer_settings.reset);
 
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
         return;
@@ -88,6 +111,15 @@ pub fn pathtracer(
         return;
     };
 
+    let mut lens = UniformBuffer::from(PathtracerLens {
+        aperture_radius: pathtracer_settings.aperture_radius,
+        focus_distance: pathtracer_settings.focus_distance,
+    });
+    lens.write_buffer(&render_device, &render_queue);
+    let Some(lens_binding) = lens.binding() else {
+        return;
+    };
+
     let bind_group = render_device.create_bind_group(
         "pathtracer_bind_group",
         &pipeline_cache.get_bind_group_layout(&pathtracer_pipelines.bind_group_layout),
@@ -95,18 +127,25 @@ pub fn pathtracer(
             &accumulation_texture.0.default_view,
             view_target.get_unsampled_color_attachment().view,
             view_uniforms_binding,
+            lens_binding,
+            status.buffer().as_entire_binding(),
         )),
     );
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+
     let command_encoder = ctx.command_encoder();
 
-    if pathtracer_settings.reset {
+    if status.take_reset() {
         command_encoder.clear_texture(
             &accumulation_texture.0.texture,
             &ImageSubresourceRange::default(),
         );
+        command_encoder.clear_buffer(status.buffer(), 0, None);
     }
 
+    let time_span = diagnostics.time_span(command_encoder, "pathtracer");
     let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("pathtracer"),
         timestamp_writes: None,
@@ -115,4 +154,6 @@ pub fn pathtracer(
     pass.set_bind_group(0, scene_bind_group, &[]);
     pass.set_bind_group(1, &bind_group, &[view_uniform_offset.offset]);
     pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+    drop(pass);
+    time_span.end(command_encoder);
 }

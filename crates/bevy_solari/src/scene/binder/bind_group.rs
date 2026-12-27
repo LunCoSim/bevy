@@ -1,6 +1,6 @@
 use super::{
     allocator::RetainedBindingArray, lights::GpuLightSource, RaytracingSceneBindings,
-    TlasInstanceSetupPipeline,
+    RaytracingSceneNeedsPreviousFrameData, TlasInstanceSetupPipeline,
 };
 use crate::scene::extract::ExtractedEnvironmentMapLight;
 use bevy_ecs::system::{Res, ResMut};
@@ -23,7 +23,7 @@ use tracing::info_span;
 pub struct BindGroupCacheState {
     cached: [Option<BindGroup>; 2],
     pub invalid: bool,
-    last_buffer_ids: [Option<BufferId>; 10],
+    last_buffer_ids: [Option<BufferId>; 16],
     last_light_count: u32,
     last_dfg_ids: Option<(TextureViewId, SamplerId)>,
     last_environment_map_light_id: Option<TextureViewId>,
@@ -43,7 +43,7 @@ impl BindGroupCacheState {
         Self {
             cached: [None, None],
             invalid: true,
-            last_buffer_ids: [None; 10],
+            last_buffer_ids: [None; 16],
             last_light_count: 0,
             last_dfg_ids: None,
             last_environment_map_light_id: None,
@@ -56,15 +56,20 @@ fn buffer_bindings<'a>(
     buffers: &'a RetainedBindingArray<BufferId, Buffer>,
     dummy: &'a Buffer,
 ) -> Vec<BufferBinding<'a>> {
-    buffers
+    let mut bindings: Vec<_> = buffers
         .iter()
         .map(|buffer| buffer.unwrap_or(dummy).as_entire_buffer_binding())
-        .collect()
+        .collect();
+    // A scene that never had an instance has no slots, and a binding array may not be empty
+    if bindings.is_empty() {
+        bindings.push(dummy.as_entire_buffer_binding());
+    }
+    bindings
 }
 
 impl RaytracingSceneBindings {
     /// Each sparse buffer's GPU buffer id, or `None` where it has not been created yet.
-    fn buffer_ids(&self) -> [Option<BufferId>; 10] {
+    fn buffer_ids(&self) -> [Option<BufferId>; 16] {
         [
             self.assets.materials.buffer().map(Buffer::id),
             self.instances.transforms.buffer().map(Buffer::id),
@@ -74,14 +79,20 @@ impl RaytracingSceneBindings {
                 .map(Buffer::id),
             self.instances.geometry_ids.buffer().map(Buffer::id),
             self.instances.material_ids.buffer().map(Buffer::id),
+            self.instances.surfaces.buffer().map(Buffer::id),
             self.instances.blas_refs.buffer().map(Buffer::id),
             self.lights.sources.buffer().map(Buffer::id),
             self.lights.directional_lights.buffer().map(Buffer::id),
+            self.lights.local_lights.buffer().map(Buffer::id),
             self.lights
                 .previous_frame_id_translations
                 .buffer()
                 .map(Buffer::id),
             self.environment_map_light_buffer.buffer().map(Buffer::id),
+            self.media_buffer.buffer().map(Buffer::id),
+            self.medium_parameters_buffer.buffer().map(Buffer::id),
+            self.air_buffer.buffer().map(Buffer::id),
+            self.air_tables_buffer.buffer().map(Buffer::id),
         ]
     }
 
@@ -161,11 +172,12 @@ impl RaytracingSceneBindings {
             samplers.push(fallback_texture.d2.sampler.deref());
         }
 
+        // A scene without lights binds the one element that says so
         let light_sources = BufferBinding {
             buffer: self.lights.sources.buffer().unwrap(),
             offset: 0,
             size: BufferSize::new(
-                self.lights.index.len() as u64 * size_of::<GpuLightSource>() as u64,
+                self.lights.index.len().max(1) as u64 * size_of::<GpuLightSource>() as u64,
             ),
         };
 
@@ -199,9 +211,21 @@ impl RaytracingSceneBindings {
             .buffer()
             .unwrap()
             .as_entire_buffer_binding();
+        let surfaces = self
+            .instances
+            .surfaces
+            .buffer()
+            .unwrap()
+            .as_entire_buffer_binding();
         let directional_lights = self
             .lights
             .directional_lights
+            .buffer()
+            .unwrap()
+            .as_entire_buffer_binding();
+        let local_lights = self
+            .lights
+            .local_lights
             .buffer()
             .unwrap()
             .as_entire_buffer_binding();
@@ -241,6 +265,12 @@ impl RaytracingSceneBindings {
                 environment_map_light,
                 &self.environment_map_light_sampler,
                 &self.environment_map_light_buffer,
+                local_lights,
+                &self.media_buffer,
+                &self.medium_parameters_buffer,
+                surfaces,
+                &self.air_buffer,
+                &self.air_tables_buffer,
             )),
         )
     }
@@ -283,6 +313,7 @@ pub fn prepare_raytracing_scene_bind_group(
     fallback_texture: Res<FallbackImage>,
     dfg_lut: Res<DfgLut>,
     extracted_environment_map_light: Res<ExtractedEnvironmentMapLight>,
+    needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
@@ -311,7 +342,13 @@ pub fn prepare_raytracing_scene_bind_group(
     );
     bindings.bind_group = None;
 
-    if bindings.instances.live_count == 0 || bindings.lights.index.is_empty() {
+    let realtime = needs_previous_frame_data.is_some();
+    if !bindings.instances.is_traceable(realtime) {
+        return;
+    }
+    // Realtime lighting packs light ids into its reservoirs and has no id for "no light". The path
+    // tracer needs none: a scene without lights is still lit by its environment map.
+    if realtime && bindings.lights.index.is_empty() {
         return;
     }
     if bindings.tlas.structures[bindings.tlas.current_index].is_none() {
@@ -420,6 +457,9 @@ fn prepare_sparse_uploads(
     instances
         .material_ids
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
+    instances
+        .surfaces
+        .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     if bindings.tlas.uses_raw_build() {
         instances
             .blas_refs
@@ -432,6 +472,9 @@ fn prepare_sparse_uploads(
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     lights
         .directional_lights
+        .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
+    lights
+        .local_lights
         .prepare_to_populate_buffers(device, cache, jobs, groups, pipelines);
     lights
         .previous_frame_id_translations

@@ -36,6 +36,7 @@ use bevy_render::settings::WgpuFeatures;
 /// * [`pathtracer::PathtracingPlugin`] - A non-realtime pathtracer for validation purposes (not added by default).
 ///
 /// To get started, add this plugin to your app, and then add `RaytracingMesh3d` and `MeshMaterial3d::<StandardMaterial>` to your entities.
+/// A [`RaytracingSurface`](scene::RaytracingSurface) takes the place of the material where a shader function gives the surface.
 pub struct SolariPlugins;
 
 impl PluginGroup for SolariPlugins {

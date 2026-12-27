@@ -10,7 +10,7 @@ use bevy_core_pipeline::{
     schedule::{Core3d, Core3dSystems},
     tonemapping::tonemapping,
 };
-use bevy_ecs::{component::Component, reflect::ReflectComponent, schedule::IntoScheduleConfigs};
+use bevy_ecs::{component::Component, reflect::ReflectComponent, schedule::{IntoScheduleConfigs, SystemSet}};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
     init_gpu_resource, renderer::RenderDevice, ExtractSchedule, Render, RenderApp, RenderStartup,
@@ -18,7 +18,8 @@ use bevy_render::{
 };
 use extract::extract_pathtracer;
 use node::{init_pathtracer_pipelines, pathtracer};
-use prepare::prepare_pathtracer_accumulation_texture;
+use prepare::{prepare_pathtracer_accumulation_texture, prepare_pathtracer_status};
+pub use prepare::{MediumOverruns, PathtracerOverruns, PathtracerStatus};
 use tracing::warn;
 
 /// Non-realtime pathtracing.
@@ -26,6 +27,12 @@ use tracing::warn;
 /// This plugin is meant to generate reference screenshots to compare against,
 /// and is not intended to be used by games.
 pub struct PathtracingPlugin;
+
+/// Ordering point for path-traced color generation, before tonemapping.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathtracingSystems {
+    Trace,
+}
 
 impl Plugin for PathtracingPlugin {
     fn build(&self, app: &mut App) {
@@ -53,11 +60,16 @@ impl Plugin for PathtracingPlugin {
             .add_systems(ExtractSchedule, extract_pathtracer)
             .add_systems(
                 Render,
-                prepare_pathtracer_accumulation_texture.in_set(RenderSystems::PrepareResources),
+                (
+                    prepare_pathtracer_accumulation_texture,
+                    prepare_pathtracer_status,
+                )
+                    .in_set(RenderSystems::PrepareResources),
             )
             .add_systems(
                 Core3d,
                 pathtracer
+                    .in_set(PathtracingSystems::Trace)
                     .after(Core3dSystems::MainPass)
                     .before(tonemapping),
             );
@@ -69,4 +81,9 @@ impl Plugin for PathtracingPlugin {
 #[require(Hdr)]
 pub struct Pathtracer {
     pub reset: bool,
+    /// Radius of the lens opening, in world units. Zero is a pinhole: every distance is sharp.
+    pub aperture_radius: f32,
+    /// Distance from the camera, along its optical axis, of the plane that is in focus.
+    /// Used only with an opening.
+    pub focus_distance: f32,
 }
