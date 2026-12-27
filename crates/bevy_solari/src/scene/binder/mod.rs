@@ -22,7 +22,7 @@ pub use self::tlas::{build_raytracing_tlas, TlasInstanceSetupPipeline};
 use super::{
     blas::BlasManager,
     extract::{ExtractedLocalLights, ExtractedMedia, StandardMaterialAssets},
-    RaytracingMesh3d, RaytracingOrder,
+    RaytracingMesh3d, RaytracingOrder, UnresolvedInstance,
 };
 use bevy_ecs::{
     entity::Entity,
@@ -66,6 +66,13 @@ pub struct RaytracingSceneBindings {
 }
 
 impl RaytracingSceneBindings {
+    /// The render world entities of the instances that this frame's scene lacks, and why.
+    ///
+    /// Each is tried again in every frame. A picture traced while there are any lacks surfaces.
+    pub fn unresolved_instances(&self) -> impl Iterator<Item = (Entity, UnresolvedInstance)> + '_ {
+        self.instances.unresolved()
+    }
+
     /// Records that a lighting pass read `previous_frame_light_id_translations`, so the next
     /// frame's table translates from this frame's light ids rather than older ones.
     pub fn note_light_translations_consumed(&self) {

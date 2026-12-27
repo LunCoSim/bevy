@@ -23,6 +23,19 @@ use derive_more::derive::From;
 #[require(MeshMaterial3d<StandardMaterial>, Transform, SyncToRenderWorld)]
 pub struct RaytracingMesh3d(pub Handle<Mesh>);
 
+/// Why an instance with a [`RaytracingMesh3d`] is not in the raytraced scene, so that no ray hits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnresolvedInstance {
+    /// Its mesh is not on the GPU, or has no acceleration structure.
+    Mesh,
+    /// Its material does not exist, or a texture of it is not on the GPU.
+    Material,
+    /// The meshes of the scene fill more than `limit` buffers.
+    TooManyMeshBuffers { limit: u32 },
+    /// The materials of the scene use more than `limit` textures.
+    TooManyTextures { limit: u32 },
+}
+
 /// Marks a [`PointLight`](bevy_light::PointLight), [`SpotLight`](bevy_light::SpotLight) or
 /// [`RectLight`](bevy_light::RectLight) as part of the raytraced scene.
 ///

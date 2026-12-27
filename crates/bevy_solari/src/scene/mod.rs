@@ -10,8 +10,8 @@ pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData}
 pub use extract::ExtractedMedia;
 pub use types::{
     RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
-    RaytracingMesh3d, RaytracingOrder, MAX_MEDIUM_ASYMMETRY, MAX_RAYTRACING_MEDIA,
-    MEDIUM_PARAMETER_VECTORS,
+    RaytracingMesh3d, RaytracingOrder, UnresolvedInstance, MAX_MEDIUM_ASYMMETRY,
+    MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS,
 };
 
 use crate::SolariPlugins;

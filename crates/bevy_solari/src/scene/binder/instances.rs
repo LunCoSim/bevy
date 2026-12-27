@@ -2,7 +2,7 @@ use super::{
     allocator::{IndexAllocator, RetainedBindingArray},
     assets::AssetState,
     lights::{GpuLightSource, LightSourceId, LightState},
-    BlasManager, RaytracingMesh3d, RaytracingSceneBindings,
+    BlasManager, RaytracingMesh3d, RaytracingSceneBindings, UnresolvedInstance,
 };
 use bevy_asset::AssetId;
 use bevy_ecs::{
@@ -75,6 +75,8 @@ struct Instance {
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
     buffers: Option<(BufferId, BufferId)>,
+    /// Why no ray can hit it, if so.
+    unresolved: Option<UnresolvedInstance>,
 }
 
 /// Stable slots, reverse dependency indices and GPU data owned by raytracing instances.
@@ -134,6 +136,15 @@ impl InstanceState {
     /// whose instances all still wait for their assets is not such a scene.
     pub fn is_traceable(&self, realtime: bool) -> bool {
         self.live_count > 0 || (!realtime && self.records.is_empty())
+    }
+
+    /// The render world entities of the instances that no ray can hit, and why.
+    pub fn unresolved(&self) -> impl Iterator<Item = (Entity, UnresolvedInstance)> + '_ {
+        // Each is retried in the next frame, so this is short, and usually empty
+        self.pending_refresh.iter().filter_map(|entity| {
+            let reason = self.records.get(entity)?.unresolved?;
+            Some((*entity, reason))
+        })
     }
 
     /// Queues every instance using `material_id` to be re-resolved.
@@ -283,11 +294,13 @@ impl InstanceState {
             mesh: mesh_id,
             material: material_id,
             buffers: previous.and_then(|instance| instance.buffers),
+            unresolved: None,
         };
         let resolved = self.resolve_instance(inputs, lights, entity, &mut instance);
+        instance.unresolved = resolved.err();
 
         self.records.insert(entity, instance);
-        if !resolved {
+        if resolved.is_err() {
             self.pending_refresh.insert(entity);
         }
     }
@@ -298,16 +311,19 @@ impl InstanceState {
         lights: &mut LightState,
         entity: Entity,
         instance: &mut Instance,
-    ) -> bool {
+    ) -> Result<(), UnresolvedInstance> {
         let slot = instance.slot;
-        let (Some(vertex_slice), Some(index_slice), Some(material_slot), Some(blas_address)) = (
+        let (Some(vertex_slice), Some(index_slice), Some(blas_address)) = (
             inputs.mesh_allocator.mesh_vertex_slice(&instance.mesh),
             inputs.mesh_allocator.mesh_index_slice(&instance.mesh),
-            inputs.assets.material_slots.get(&instance.material),
             inputs.blas_manager.device_address(&instance.mesh),
         ) else {
             self.deactivate_instance(lights, entity, instance);
-            return false;
+            return Err(UnresolvedInstance::Mesh);
+        };
+        let Some(material_slot) = inputs.assets.material_slots.get(&instance.material) else {
+            self.deactivate_instance(lights, entity, instance);
+            return Err(inputs.assets.unresolved(&instance.material));
         };
 
         let vertex_buffer_key = vertex_slice.buffer.id();
@@ -322,7 +338,7 @@ impl InstanceState {
                 MAX_MESH_SLAB_COUNT.get()
             ));
             self.deactivate_instance(lights, entity, instance);
-            return false;
+            return Err(UnresolvedInstance::TooManyMeshBuffers { limit: capacity });
         }
 
         let previous_buffers = instance.buffers.take();
@@ -363,7 +379,7 @@ impl InstanceState {
         } else {
             lights.remove_light(LightSourceId::EmissiveMesh(entity));
         }
-        true
+        Ok(())
     }
 
     fn write_transforms(
@@ -459,6 +475,7 @@ mod tests {
                 mesh: AssetId::default(),
                 material: AssetId::default(),
                 buffers: None,
+                unresolved: Some(UnresolvedInstance::Mesh),
             },
         );
         instances.pending_refresh.insert(entity);
@@ -482,6 +499,10 @@ mod tests {
             let slot = add_waiting(&mut instances, entity);
             assert!(!instances.is_traceable(false), "its only instance waits");
             assert!(!instances.is_traceable(true));
+            assert_eq!(
+                instances.unresolved().collect::<Vec<_>>(),
+                [(entity, UnresolvedInstance::Mesh)]
+            );
 
             instances.set_blas_ref(slot, GpuBlasRef(1));
             assert!(instances.is_traceable(false));
@@ -490,6 +511,7 @@ mod tests {
             instances.remove_instances(&mut lights, [entity]);
             assert!(instances.is_traceable(false));
             assert!(!instances.is_traceable(true));
+            assert_eq!(instances.unresolved().count(), 0);
             assert_eq!(instances.drawable().count(), 0);
             assert_eq!(instances.slots.high_water_mark(), 1);
         }

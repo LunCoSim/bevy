@@ -1,7 +1,7 @@
 use super::{
     allocator::{RetainedBindingArray, SlotAllocator},
     instances::InstanceState,
-    StandardMaterialAssets,
+    StandardMaterialAssets, UnresolvedInstance,
 };
 use bevy_asset::AssetId;
 use bevy_color::{ColorToComponents, LinearRgba};
@@ -55,8 +55,8 @@ pub struct AssetState {
     pub material_slots: SlotAllocator<AssetId<StandardMaterial>>,
     material_textures: HashMap<AssetId<StandardMaterial>, MaterialTextures>,
     pub emissive_materials: HashSet<AssetId<StandardMaterial>>,
-    /// Materials to retry because at least one required texture is not on the GPU yet.
-    unresolved_materials: HashSet<AssetId<StandardMaterial>>,
+    /// Materials to retry, and what each lacks.
+    unresolved_materials: HashMap<AssetId<StandardMaterial>, UnresolvedInstance>,
     /// Bound images whose replacement GPU data has not landed yet.
     pending_texture_updates: HashSet<AssetId<Image>>,
 }
@@ -69,7 +69,7 @@ impl AssetState {
             material_slots: SlotAllocator::new(),
             material_textures: HashMap::default(),
             emissive_materials: HashSet::default(),
-            unresolved_materials: HashSet::default(),
+            unresolved_materials: HashMap::default(),
             pending_texture_updates: HashSet::default(),
         }
     }
@@ -119,7 +119,7 @@ impl AssetState {
             }
         }
 
-        for material_id in core::mem::take(&mut self.unresolved_materials) {
+        for material_id in core::mem::take(&mut self.unresolved_materials).into_keys() {
             self.update_material(material_id, instances, material_assets, texture_assets);
         }
     }
@@ -151,7 +151,7 @@ impl AssetState {
             let Some(handle) = handle else { continue };
             let image_id = handle.id();
             if texture_assets.get(image_id).is_none() {
-                self.defer_material(material_id, instances);
+                self.defer_material(material_id, UnresolvedInstance::Material, instances);
                 return;
             }
             *slot = Some(image_id);
@@ -169,7 +169,10 @@ impl AssetState {
                      be rendered.",
                     MAX_TEXTURE_COUNT.get()
                 ));
-                self.defer_material(material_id, instances);
+                let reason = UnresolvedInstance::TooManyTextures {
+                    limit: MAX_TEXTURE_COUNT.get(),
+                };
+                self.defer_material(material_id, reason, instances);
                 return;
             }
         }
@@ -237,10 +240,19 @@ impl AssetState {
     fn defer_material(
         &mut self,
         material_id: AssetId<StandardMaterial>,
+        reason: UnresolvedInstance,
         instances: &mut InstanceState,
     ) {
         self.remove_material(material_id, instances);
-        self.unresolved_materials.insert(material_id);
+        self.unresolved_materials.insert(material_id, reason);
+    }
+
+    /// What a material without a slot lacks.
+    pub fn unresolved(&self, material_id: &AssetId<StandardMaterial>) -> UnresolvedInstance {
+        self.unresolved_materials
+            .get(material_id)
+            .copied()
+            .unwrap_or(UnresolvedInstance::Material)
     }
 
     fn remove_material(
