@@ -5,7 +5,7 @@ use super::{
 use crate::scene::extract::ExtractedEnvironmentMapLight;
 use bevy_ecs::system::{Res, ResMut};
 use bevy_math::Mat3;
-use bevy_pbr::DfgLut;
+use bevy_pbr::{air::AirBuffers, DfgLut};
 use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
@@ -69,7 +69,7 @@ fn buffer_bindings<'a>(
 
 impl RaytracingSceneBindings {
     /// Each sparse buffer's GPU buffer id, or `None` where it has not been created yet.
-    fn buffer_ids(&self) -> [Option<BufferId>; 16] {
+    fn buffer_ids(&self, air: &AirBuffers) -> [Option<BufferId>; 16] {
         [
             self.assets.materials.buffer().map(Buffer::id),
             self.instances.transforms.buffer().map(Buffer::id),
@@ -91,13 +91,14 @@ impl RaytracingSceneBindings {
             self.environment_map_light_buffer.buffer().map(Buffer::id),
             self.media_buffer.buffer().map(Buffer::id),
             self.medium_parameters_buffer.buffer().map(Buffer::id),
-            self.air_buffer.buffer().map(Buffer::id),
-            self.air_tables_buffer.buffer().map(Buffer::id),
+            air.air().map(Buffer::id),
+            air.tables().map(Buffer::id),
         ]
     }
 
     fn take_bind_group_invalidation(
         &mut self,
+        air: &AirBuffers,
         dfg_view: &TextureView,
         dfg_sampler: &Sampler,
         environment_map_light: &TextureView,
@@ -113,7 +114,7 @@ impl RaytracingSceneBindings {
             invalid |= core::mem::replace(dirty, false);
         }
 
-        let buffer_ids = self.buffer_ids();
+        let buffer_ids = self.buffer_ids(air);
         if self.bind_groups.last_buffer_ids != buffer_ids {
             self.bind_groups.last_buffer_ids = buffer_ids;
             invalid = true;
@@ -142,6 +143,7 @@ impl RaytracingSceneBindings {
 
     fn create_bind_group(
         &self,
+        air: &AirBuffers,
         current_index: usize,
         render_device: &RenderDevice,
         layout: &BindGroupLayout,
@@ -269,14 +271,15 @@ impl RaytracingSceneBindings {
                 &self.media_buffer,
                 &self.medium_parameters_buffer,
                 surfaces,
-                &self.air_buffer,
-                &self.air_tables_buffer,
+                air.air().unwrap().as_entire_binding(),
+                air.tables().unwrap().as_entire_binding(),
             )),
         )
     }
 
     fn cache_bind_group(
         &mut self,
+        air: &AirBuffers,
         current_index: usize,
         render_device: &RenderDevice,
         pipeline_cache: &PipelineCache,
@@ -292,6 +295,7 @@ impl RaytracingSceneBindings {
         // Only resolve the layout on a miss, as it locks and hashes the whole descriptor
         let layout = pipeline_cache.get_bind_group_layout(&self.bind_group_layout);
         let bind_group = self.create_bind_group(
+            air,
             current_index,
             render_device,
             &layout,
@@ -312,6 +316,7 @@ pub fn prepare_raytracing_scene_bind_group(
     texture_assets: Res<RenderAssets<GpuImage>>,
     fallback_texture: Res<FallbackImage>,
     dfg_lut: Res<DfgLut>,
+    air: Res<AirBuffers>,
     extracted_environment_map_light: Res<ExtractedEnvironmentMapLight>,
     needs_previous_frame_data: Option<Res<RaytracingSceneNeedsPreviousFrameData>>,
     render_device: Res<RenderDevice>,
@@ -372,12 +377,13 @@ pub fn prepare_raytracing_scene_bind_group(
         &render_queue,
     );
 
-    if bindings.take_bind_group_invalidation(dfg_view, dfg_sampler, environment_map_light) {
+    if bindings.take_bind_group_invalidation(&air, dfg_view, dfg_sampler, environment_map_light) {
         bindings.bind_groups.cached = [None, None];
     }
 
     let current_index = bindings.tlas.current_index;
     bindings.bind_group = Some(bindings.cache_bind_group(
+        &air,
         current_index,
         &render_device,
         &pipeline_cache,

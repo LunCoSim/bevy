@@ -1,16 +1,13 @@
 use bevy_asset::Handle;
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::{
-    component::Component, prelude::ReflectComponent, resource::Resource, template::FromTemplate,
-};
-use bevy_math::{UVec2, UVec4, Vec3, Vec4};
+use bevy_ecs::{component::Component, prelude::ReflectComponent, template::FromTemplate};
+use bevy_math::{UVec4, Vec3};
 use bevy_mesh::Mesh;
 use bevy_pbr::{MeshMaterial3d, StandardMaterial};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::sync_world::SyncToRenderWorld;
 use bevy_transform::components::Transform;
 use derive_more::derive::From;
-use std::sync::Arc;
 
 /// A mesh component used for raytracing.
 ///
@@ -164,119 +161,3 @@ pub const MAX_MEDIUM_ASYMMETRY: f32 = 0.95;
 #[derive(Component, Clone, Debug, Default, Reflect, PartialEq, Eq)]
 #[reflect(Component, Default, Clone, PartialEq)]
 pub struct RaytracingOrder(pub String);
-
-/// The air of the planet that the raytraced scene lies on, as a shell of gas, aerosol and ozone.
-///
-/// An application writes this resource into the render world in
-/// [`ExtractSchedule`](bevy_render::ExtractSchedule), and removes it for a scene without air. It dims
-/// rays between surfaces, media and local lights, and adds the light that the air scatters. The
-/// application also gives the environment map a sky of the same air, and the directional light the
-/// illuminance below it: a ray that leaves the scene takes the environment map as it is, and a ray
-/// to a directional light is not dimmed.
-///
-/// Lengths are in metres. Coefficients are per metre and channel at the datum. Gas and aerosol thin
-/// out with height exponentially, and ozone has the shape of a triangle.
-#[derive(Resource, Clone, Debug)]
-pub struct RaytracingAir {
-    /// A point of the world near the camera. Heights have the precision of the distance from it.
-    pub eye: Vec3,
-    /// Of `eye`, above the datum.
-    pub eye_height: f32,
-    /// The vertical at `eye`.
-    pub up: Vec3,
-    /// Of the datum, a sphere.
-    pub ground_radius: f32,
-    /// The height where the air ends, greater than zero.
-    pub top_height: f32,
-    pub to_sun: Vec3,
-    /// Lux outside the air.
-    pub solar_illuminance: Vec3,
-    /// Of the Sun's disc, in radians.
-    pub sun_angular_radius: f32,
-    pub gas_scattering: Vec3,
-    pub gas_scale_height: f32,
-    pub aerosol_extinction: Vec3,
-    pub aerosol_scattering: Vec3,
-    pub aerosol_scale_height: f32,
-    /// The g of the Cornette-Shanks phase function, from -1 to 1 without the ends.
-    pub aerosol_asymmetry: f32,
-    pub ozone_absorption: Vec3,
-    pub ozone_center: f32,
-    pub ozone_half_width: f32,
-    pub tables: Arc<RaytracingAirTables>,
-}
-
-/// The light in a [`RaytracingAir`] that does not depend on the camera.
-///
-/// With R for the radius of the datum and H for the height of the top, for a height h and the cosine c
-/// of the zenith angle, both tables run evenly over their coordinates from 0 to 1.
-#[derive(Debug, PartialEq)]
-pub struct RaytracingAirTables {
-    transmittance_size: UVec2,
-    multiple_size: UVec2,
-    /// The rows of both tables, one table after the other.
-    pub(super) rows: Vec<Vec4>,
-}
-
-impl RaytracingAirTables {
-    /// Each table is its size, columns and rows, and the values row by row.
-    ///
-    /// `transmittance` is the part of the light that passes from outside the air. Its columns run over
-    /// the distance to the top, from the shortest one at that height, `H - h`, to that along the
-    /// horizon, and its rows over `sqrt(h (2 R + h)) / sqrt(H (2 R + H))`. `multiple_scattering` is the
-    /// luminance of light that has been scattered before, per lux outside the air. Its columns run over
-    /// `(sign(c) sqrt(|c|) + 1) / 2` and its rows over `sqrt(h / H)`.
-    ///
-    /// Returns `None` if a table has fewer than two rows or columns, or not as many values as its size
-    /// says.
-    pub fn new(
-        (transmittance_size, transmittance): (UVec2, impl IntoIterator<Item = Vec3>),
-        (multiple_size, multiple_scattering): (UVec2, impl IntoIterator<Item = Vec3>),
-    ) -> Option<Self> {
-        let count = |size: UVec2| {
-            (size.min_element() >= 2)
-                .then(|| (size.x as usize).checked_mul(size.y as usize))
-                .flatten()
-        };
-        let first = count(transmittance_size)?;
-        let all = first.checked_add(count(multiple_size)?)?;
-        let mut rows: Vec<Vec4> = transmittance.into_iter().map(|v| v.extend(0.0)).collect();
-        if rows.len() != first {
-            return None;
-        }
-        rows.extend(multiple_scattering.into_iter().map(|v| v.extend(0.0)));
-        (rows.len() == all).then_some(Self {
-            transmittance_size,
-            multiple_size,
-            rows,
-        })
-    }
-
-    pub fn transmittance_size(&self) -> UVec2 {
-        self.transmittance_size
-    }
-
-    pub fn multiple_size(&self) -> UVec2 {
-        self.multiple_size
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn air_tables_have_the_values_that_their_sizes_say() {
-        let new = |size: UVec2, values: usize| {
-            RaytracingAirTables::new(
-                (size, vec![Vec3::ONE; values]),
-                (UVec2::splat(2), [Vec3::X; 4]),
-            )
-        };
-        let tables = new(UVec2::new(3, 2), 6).expect("the sizes fit");
-        assert_eq!(tables.rows.len(), 10);
-        assert_eq!(tables.rows[6], Vec4::new(1.0, 0.0, 0.0, 0.0));
-        assert_eq!(new(UVec2::new(3, 2), 5), None);
-        assert_eq!(new(UVec2::new(6, 1), 6), None);
-    }
-}

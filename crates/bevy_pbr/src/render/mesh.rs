@@ -1,3 +1,4 @@
+use crate::air::ViewAir;
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
@@ -394,6 +395,7 @@ pub fn check_views_need_specialization(
         (
             Has<OrderIndependentTransparencySettings>,
             Has<ExtractedAtmosphere>,
+            Has<ViewAir>,
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
         ),
@@ -415,7 +417,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows),
+        (has_oit, has_atmosphere, has_planet_air, has_ssr, has_contact_shadows),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -461,6 +463,10 @@ pub fn check_views_need_specialization(
 
         if has_atmosphere {
             view_key |= MeshPipelineKey::ATMOSPHERE;
+        }
+
+        if has_planet_air {
+            view_key |= MeshPipelineKey::PLANET_AIR;
         }
 
         if has_contact_shadows {
@@ -3436,7 +3442,8 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        const PLANET_AIR                        = 1 << 25;
+        const LAST_FLAG                         = Self::PLANET_AIR.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -4034,6 +4041,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::ATMOSPHERE) {
             shader_defs.push("ATMOSPHERE".into());
+        }
+
+        if key.contains(MeshPipelineKey::PLANET_AIR) {
+            shader_defs.push("PLANET_AIR".into());
         }
 
         if self.binding_arrays_are_usable {

@@ -27,6 +27,8 @@ import bevy_render::maths::{E, powsafe};
 
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume;
 
+@if(PLANET_AIR) import package::air::haze;
+
 @if(MESHLET_MESH_MATERIAL_PASS) import package::meshlet::visibility_buffer_resolve::VertexOutput;
 @elif(PREPASS_PIPELINE) import package::prepass::io::VertexOutput;
 @else import package::render::forward_io::VertexOutput;
@@ -975,7 +977,20 @@ fn premultiply_alpha(standard_material_flags: u32, color: vec4<f32>) -> vec4<f32
 }
 }
 
-/// fog, alpha premultiply
+/// How much of what is behind a surface its colour stands for, as it is before `premultiply_alpha`.
+@if(PLANET_AIR)
+fn haze_cover(material_flags: u32, alpha: f32) -> f32 {
+@if(BLEND_PREMULTIPLIED_ALPHA) {
+    let alpha_mode = material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD { return 0.0; }
+    return alpha;
+}
+@if(!BLEND_PREMULTIPLIED_ALPHA)
+    // The blending multiplies the colour by its alpha
+    return 1.0;
+}
+
+/// fog, haze, alpha premultiply
 /// for non-hdr cameras, tonemapping and debanding
 fn main_pass_post_lighting_processing(
     pbr_input: pbr_types::PbrInput,
@@ -993,6 +1008,12 @@ fn main_pass_post_lighting_processing(
             view_bindings::view.world_position.xyz,
             pbr_input.frag_coord.xy,
         );
+    }
+
+    // A surface that multiplies has no light of its own, and what is behind it has its haze already
+    @if(PLANET_AIR && !BLEND_MULTIPLY)
+    if ((pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT) != 0u) {
+        output_color = haze::through_air(output_color, pbr_input.world_position.xyz, haze_cover(pbr_input.material.flags, output_color.a));
     }
 
 @if(TONEMAP_IN_SHADER) {

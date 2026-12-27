@@ -39,6 +39,7 @@ use core::fmt::Write;
 use core::num::NonZero;
 
 use crate::{
+    air::{AirBuffers, AirLightPipeline, GpuAir, ViewAirLight},
     contact_shadows::{
         ContactShadowsBuffer, ContactShadowsUniform, ViewContactShadowsUniformOffset,
     },
@@ -100,6 +101,7 @@ bitflags::bitflags! {
         const DISTANCE_FOG                     = 1 << 14;
         const AREA_LIGHT_LUTS                  = 1 << 15;
         const VIEW_TRANSMISSION_TEXTURE        = 1 << 16;
+        const PLANET_AIR                       = 1 << 17;
     }
 }
 
@@ -149,6 +151,9 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         }
         if value.contains(MeshPipelineKey::ATMOSPHERE) {
             result |= MeshPipelineViewLayoutKey::ATMOSPHERE;
+        }
+        if value.contains(MeshPipelineKey::PLANET_AIR) {
+            result |= MeshPipelineViewLayoutKey::PLANET_AIR;
         }
 
         if cfg!(feature = "bluenoise_texture") {
@@ -492,6 +497,17 @@ fn layout_entries(
             (38, sampler(SamplerBindingType::Filtering)),
         ));
     }
+    // The air of the planet and the light in it
+    if layout_key.contains(MeshPipelineViewLayoutKey::PLANET_AIR) {
+        entries = entries.extend_with_indices((
+            (39, uniform_buffer::<GpuAir>(false)),
+            (
+                40,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (41, sampler(SamplerBindingType::Filtering)),
+        ));
+    }
 
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
@@ -670,6 +686,7 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&ViewContactShadowsUniformOffset>,
             Option<&OrderIndependentTransparencySettingsOffset>,
             Has<ScreenSpaceTransmission>,
+            Option<&ViewAirLight>,
         ),
     )>,
     (images, fallback_image, fallback_image_zero): (
@@ -694,6 +711,7 @@ pub fn prepare_mesh_view_bind_groups(
         Res<AreaLightLuts>,
         Res<DfgLut>,
     ),
+    (air_buffers, air_light_pipeline): (Option<Res<AirBuffers>>, Option<Res<AirLightPipeline>>),
     // TODO: Figure out how to reuse the memory. `BindGroupEntry` is non-send on wasm with atomics.
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
@@ -740,6 +758,7 @@ pub fn prepare_mesh_view_bind_groups(
                 view_contact_shadows_offset,
                 view_oit_settings_offset,
                 has_transmission,
+                air_light,
             ),
         ) in &views
         {
@@ -912,6 +931,18 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|img| (&img.texture_view, &img.sampler))
                     .unwrap_or((&fallback_image.d2.texture_view, &fallback_image.d2.sampler));
                 entries = entries.extend_with_indices(((37, dfg_view), (38, dfg_sampler)));
+            }
+
+            if let Some(air_light) = air_light
+                && let Some(air) = air_buffers.as_ref().and_then(|buffers| buffers.air())
+                && let Some(pipeline) = air_light_pipeline.as_ref()
+            {
+                layout_key |= MeshPipelineViewLayoutKey::PLANET_AIR;
+                entries = entries.extend_with_indices((
+                    (39, air.as_entire_binding()),
+                    (40, &air_light.texture.default_view),
+                    (41, &pipeline.sampler),
+                ));
             }
 
             let environment_map_bind_group_entries =

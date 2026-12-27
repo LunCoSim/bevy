@@ -1,5 +1,6 @@
 import package::render::mesh_view_types as types;
 import package::atmosphere::types as atmosphere_types;
+import package::air::path::Air;
 import bevy_render::{
     view::View,
     globals::Globals,
@@ -110,6 +111,12 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @if(DFG_LUT) {
 @group(0) @binding(37) var dfg_lut: texture_2d<f32>;
 @group(0) @binding(38) var dfg_lut_sampler: sampler;
+}
+
+@if(PLANET_AIR) {
+@group(0) @binding(39) var<uniform> planet_air: Air;
+@group(0) @binding(40) var air_light: texture_3d<f32>;
+@group(0) @binding(41) var air_light_sampler: sampler;
 }
 
 @if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY) {

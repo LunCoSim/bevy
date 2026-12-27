@@ -24,6 +24,7 @@ pub mod experimental {
     }
 }
 
+pub mod air;
 mod atmosphere;
 mod cluster;
 pub mod contact_shadows;
@@ -242,6 +243,7 @@ impl Plugin for PbrPlugin {
                 SyncComponentPlugin::<AmbientLight, Self>::default(),
             ))
             .add_plugins((
+                air::PlanetAirPlugin,
                 ScatteringMediumPlugin,
                 AtmospherePlugin,
                 GpuClusteringPlugin,

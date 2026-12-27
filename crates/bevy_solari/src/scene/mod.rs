@@ -9,7 +9,7 @@ pub use binder::prepare_raytracing_scene_resources;
 pub use binder::{RaytracingSceneBindings, RaytracingSceneNeedsPreviousFrameData};
 pub use extract::ExtractedMedia;
 pub use types::{
-    RaytracingAir, RaytracingAirTables, RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
+    RaytracingLight, RaytracingMedium, RaytracingMediumContent, RaytracingMediumShape,
     RaytracingMesh3d, RaytracingOrder, RaytracingSurface, UnresolvedInstance, MAX_MEDIUM_ASYMMETRY,
     MAX_RAYTRACING_MEDIA, MEDIUM_PARAMETER_VECTORS, SURFACE_PARAMETER_VECTORS,
 };
