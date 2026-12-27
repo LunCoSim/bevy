@@ -8,11 +8,13 @@ use crate::{
 };
 
 use super::LayoutContext;
+use crate::calc::CalcSink;
 
 impl Val {
     fn into_length_percentage_auto(
         self,
         context: &LayoutContext,
+        calc: &mut CalcSink,
     ) -> taffy::style::LengthPercentageAuto {
         match self {
             Val::Auto => style_helpers::auto(),
@@ -30,10 +32,17 @@ impl Val {
             Val::Rem(value) => {
                 style_helpers::length(context.scale_factor * value * context.rem_size)
             }
+            Val::Calc(length) => {
+                taffy::style::LengthPercentageAuto::calc(calc.insert(length, context))
+            }
         }
     }
 
-    fn into_length_percentage(self, context: &LayoutContext) -> taffy::style::LengthPercentage {
+    fn into_length_percentage(
+        self,
+        context: &LayoutContext,
+        calc: &mut CalcSink,
+    ) -> taffy::style::LengthPercentage {
         match self {
             Val::Auto => style_helpers::length(0.0_f32),
             Val::Percent(value) => style_helpers::percent(value / 100.),
@@ -50,6 +59,7 @@ impl Val {
             Val::Rem(value) => {
                 style_helpers::length(context.scale_factor * value * context.rem_size)
             }
+            Val::Calc(length) => taffy::style::LengthPercentage::calc(calc.insert(length, context)),
         }
     }
 
@@ -63,8 +73,9 @@ impl Val {
     fn into_length_percentage_for_border(
         self,
         context: &LayoutContext,
+        calc: &mut CalcSink,
     ) -> taffy::style::LengthPercentage {
-        let length = self.into_length_percentage(context);
+        let length = self.into_length_percentage(context, calc);
         let raw = length.into_raw();
         // we're only snapping if sized in non-zero px
         if raw.tag() == taffy::style::CompactLength::LENGTH_TAG && raw.value() > 0.0 {
@@ -74,13 +85,17 @@ impl Val {
         }
     }
 
-    fn into_dimension(self, context: &LayoutContext) -> taffy::style::Dimension {
-        self.into_length_percentage_auto(context).into()
+    fn into_dimension(
+        self,
+        context: &LayoutContext,
+        calc: &mut CalcSink,
+    ) -> taffy::style::Dimension {
+        self.into_length_percentage_auto(context, calc).into()
     }
 }
 
 impl UiRect {
-    fn map_to_taffy_rect<T>(self, map_fn: impl Fn(Val) -> T) -> taffy::geometry::Rect<T> {
+    fn map_to_taffy_rect<T>(self, mut map_fn: impl FnMut(Val) -> T) -> taffy::geometry::Rect<T> {
         taffy::geometry::Rect {
             left: map_fn(self.left),
             right: map_fn(self.right),
@@ -90,7 +105,7 @@ impl UiRect {
     }
 }
 
-pub fn from_node(node: &Node, context: &LayoutContext) -> taffy::style::Style {
+pub fn from_node(node: &Node, context: &LayoutContext, calc: &mut CalcSink) -> taffy::style::Style {
     taffy::style::Style {
         display: node.display.into(),
         box_sizing: node.box_sizing.into(),
@@ -112,61 +127,61 @@ pub fn from_node(node: &Node, context: &LayoutContext) -> taffy::style::Style {
         justify_content: node.justify_content.into(),
         direction: node.direction.into(),
         inset: taffy::Rect {
-            left: node.left.into_length_percentage_auto(context),
-            right: node.right.into_length_percentage_auto(context),
-            top: node.top.into_length_percentage_auto(context),
-            bottom: node.bottom.into_length_percentage_auto(context),
+            left: node.left.into_length_percentage_auto(context, calc),
+            right: node.right.into_length_percentage_auto(context, calc),
+            top: node.top.into_length_percentage_auto(context, calc),
+            bottom: node.bottom.into_length_percentage_auto(context, calc),
         },
         margin: node
             .margin
-            .map_to_taffy_rect(|m| m.into_length_percentage_auto(context)),
+            .map_to_taffy_rect(|m| m.into_length_percentage_auto(context, calc)),
         padding: node
             .padding
-            .map_to_taffy_rect(|m| m.into_length_percentage(context)),
+            .map_to_taffy_rect(|m| m.into_length_percentage(context, calc)),
         // border floors >=1px sized to nearest (>=1) real pixel size, see `into_length_percentage_for_border`.
         border: node
             .border
-            .map_to_taffy_rect(|m| m.into_length_percentage_for_border(context)),
+            .map_to_taffy_rect(|m| m.into_length_percentage_for_border(context, calc)),
         flex_grow: node.flex_grow,
         flex_shrink: node.flex_shrink,
-        flex_basis: node.flex_basis.into_dimension(context),
+        flex_basis: node.flex_basis.into_dimension(context, calc),
         size: taffy::Size {
-            width: node.width.into_dimension(context),
-            height: node.height.into_dimension(context),
+            width: node.width.into_dimension(context, calc),
+            height: node.height.into_dimension(context, calc),
         },
         min_size: taffy::Size {
-            width: node.min_width.into_length_percentage_auto(context),
-            height: node.min_height.into_length_percentage_auto(context),
+            width: node.min_width.into_length_percentage_auto(context, calc),
+            height: node.min_height.into_length_percentage_auto(context, calc),
         },
         max_size: taffy::Size {
-            width: node.max_width.into_length_percentage_auto(context),
-            height: node.max_height.into_length_percentage_auto(context),
+            width: node.max_width.into_length_percentage_auto(context, calc),
+            height: node.max_height.into_length_percentage_auto(context, calc),
         },
         aspect_ratio: node.aspect_ratio,
         gap: taffy::Size {
-            width: node.column_gap.into_length_percentage(context),
-            height: node.row_gap.into_length_percentage(context),
+            width: node.column_gap.into_length_percentage(context, calc),
+            height: node.row_gap.into_length_percentage(context, calc),
         },
         grid_auto_flow: node.grid_auto_flow.into(),
         grid_template_rows: node
             .grid_template_rows
             .iter()
-            .map(|track| track.clone_into_repeated_taffy_track(context))
+            .map(|track| track.clone_into_repeated_taffy_track(context, calc))
             .collect::<Vec<_>>(),
         grid_template_columns: node
             .grid_template_columns
             .iter()
-            .map(|track| track.clone_into_repeated_taffy_track(context))
+            .map(|track| track.clone_into_repeated_taffy_track(context, calc))
             .collect::<Vec<_>>(),
         grid_auto_rows: node
             .grid_auto_rows
             .iter()
-            .map(|track| track.into_taffy_track(context))
+            .map(|track| track.into_taffy_track(context, calc))
             .collect::<Vec<_>>(),
         grid_auto_columns: node
             .grid_auto_columns
             .iter()
-            .map(|track| track.into_taffy_track(context))
+            .map(|track| track.into_taffy_track(context, calc))
             .collect::<Vec<_>>(),
         grid_row: node.grid_row.into(),
         grid_column: node.grid_column.into(),
@@ -393,15 +408,23 @@ impl From<GridPlacement> for taffy::geometry::Line<taffy::style::GridPlacement<S
 }
 
 impl MinTrackSizingFunction {
-    fn into_taffy(self, context: &LayoutContext) -> taffy::style::MinTrackSizingFunction {
+    fn into_taffy(
+        self,
+        context: &LayoutContext,
+        calc: &mut CalcSink,
+    ) -> taffy::style::MinTrackSizingFunction {
         match self {
-            MinTrackSizingFunction::Px(val) => Val::Px(val).into_length_percentage(context).into(),
-            MinTrackSizingFunction::Percent(val) => {
-                Val::Percent(val).into_length_percentage(context).into()
+            MinTrackSizingFunction::Px(val) => {
+                Val::Px(val).into_length_percentage(context, calc).into()
             }
-            MinTrackSizingFunction::Em(val) => Val::Em(val).into_length_percentage(context).into(),
+            MinTrackSizingFunction::Percent(val) => Val::Percent(val)
+                .into_length_percentage(context, calc)
+                .into(),
+            MinTrackSizingFunction::Em(val) => {
+                Val::Em(val).into_length_percentage(context, calc).into()
+            }
             MinTrackSizingFunction::Rem(val) => {
-                Val::Rem(val).into_length_percentage(context).into()
+                Val::Rem(val).into_length_percentage(context, calc).into()
             }
             MinTrackSizingFunction::Auto => taffy::style::MinTrackSizingFunction::auto(),
             MinTrackSizingFunction::MinContent => {
@@ -411,27 +434,39 @@ impl MinTrackSizingFunction {
                 taffy::style::MinTrackSizingFunction::max_content()
             }
             MinTrackSizingFunction::VMin(val) => {
-                Val::VMin(val).into_length_percentage(context).into()
+                Val::VMin(val).into_length_percentage(context, calc).into()
             }
             MinTrackSizingFunction::VMax(val) => {
-                Val::VMax(val).into_length_percentage(context).into()
+                Val::VMax(val).into_length_percentage(context, calc).into()
             }
-            MinTrackSizingFunction::Vh(val) => Val::Vh(val).into_length_percentage(context).into(),
-            MinTrackSizingFunction::Vw(val) => Val::Vw(val).into_length_percentage(context).into(),
+            MinTrackSizingFunction::Vh(val) => {
+                Val::Vh(val).into_length_percentage(context, calc).into()
+            }
+            MinTrackSizingFunction::Vw(val) => {
+                Val::Vw(val).into_length_percentage(context, calc).into()
+            }
         }
     }
 }
 
 impl MaxTrackSizingFunction {
-    fn into_taffy(self, context: &LayoutContext) -> taffy::style::MaxTrackSizingFunction {
+    fn into_taffy(
+        self,
+        context: &LayoutContext,
+        calc: &mut CalcSink,
+    ) -> taffy::style::MaxTrackSizingFunction {
         match self {
-            MaxTrackSizingFunction::Px(val) => Val::Px(val).into_length_percentage(context).into(),
-            MaxTrackSizingFunction::Percent(val) => {
-                Val::Percent(val).into_length_percentage(context).into()
+            MaxTrackSizingFunction::Px(val) => {
+                Val::Px(val).into_length_percentage(context, calc).into()
             }
-            MaxTrackSizingFunction::Em(val) => Val::Em(val).into_length_percentage(context).into(),
+            MaxTrackSizingFunction::Percent(val) => Val::Percent(val)
+                .into_length_percentage(context, calc)
+                .into(),
+            MaxTrackSizingFunction::Em(val) => {
+                Val::Em(val).into_length_percentage(context, calc).into()
+            }
             MaxTrackSizingFunction::Rem(val) => {
-                Val::Rem(val).into_length_percentage(context).into()
+                Val::Rem(val).into_length_percentage(context, calc).into()
             }
             MaxTrackSizingFunction::Auto => taffy::style::MaxTrackSizingFunction::auto(),
             MaxTrackSizingFunction::MinContent => {
@@ -443,7 +478,7 @@ impl MaxTrackSizingFunction {
             MaxTrackSizingFunction::FitContentPx(val) => {
                 taffy::style::MaxTrackSizingFunction::fit_content_px(
                     Val::Px(val)
-                        .into_length_percentage(context)
+                        .into_length_percentage(context, calc)
                         .into_raw()
                         .value(),
                 )
@@ -451,7 +486,7 @@ impl MaxTrackSizingFunction {
             MaxTrackSizingFunction::FitContentPercent(val) => {
                 taffy::style::MaxTrackSizingFunction::fit_content_percent(
                     Val::Percent(val)
-                        .into_length_percentage(context)
+                        .into_length_percentage(context, calc)
                         .into_raw()
                         .value(),
                 )
@@ -460,21 +495,29 @@ impl MaxTrackSizingFunction {
                 taffy::style::MaxTrackSizingFunction::fr(fraction)
             }
             MaxTrackSizingFunction::VMin(val) => {
-                Val::VMin(val).into_length_percentage(context).into()
+                Val::VMin(val).into_length_percentage(context, calc).into()
             }
             MaxTrackSizingFunction::VMax(val) => {
-                Val::VMax(val).into_length_percentage(context).into()
+                Val::VMax(val).into_length_percentage(context, calc).into()
             }
-            MaxTrackSizingFunction::Vh(val) => Val::Vh(val).into_length_percentage(context).into(),
-            MaxTrackSizingFunction::Vw(val) => Val::Vw(val).into_length_percentage(context).into(),
+            MaxTrackSizingFunction::Vh(val) => {
+                Val::Vh(val).into_length_percentage(context, calc).into()
+            }
+            MaxTrackSizingFunction::Vw(val) => {
+                Val::Vw(val).into_length_percentage(context, calc).into()
+            }
         }
     }
 }
 
 impl GridTrack {
-    fn into_taffy_track(self, context: &LayoutContext) -> taffy::style::TrackSizingFunction {
-        let min = self.min_sizing_function.into_taffy(context);
-        let max = self.max_sizing_function.into_taffy(context);
+    fn into_taffy_track(
+        self,
+        context: &LayoutContext,
+        calc: &mut CalcSink,
+    ) -> taffy::style::TrackSizingFunction {
+        let min = self.min_sizing_function.into_taffy(context, calc);
+        let max = self.max_sizing_function.into_taffy(context, calc);
         style_helpers::minmax(min, max)
     }
 }
@@ -483,10 +526,11 @@ impl RepeatedGridTrack {
     fn clone_into_repeated_taffy_track(
         &self,
         context: &LayoutContext,
+        calc: &mut CalcSink,
     ) -> taffy::style::GridTemplateComponent<String> {
         if self.tracks.len() == 1 && self.repetition == GridTrackRepetition::Count(1) {
-            let min = self.tracks[0].min_sizing_function.into_taffy(context);
-            let max = self.tracks[0].max_sizing_function.into_taffy(context);
+            let min = self.tracks[0].min_sizing_function.into_taffy(context, calc);
+            let max = self.tracks[0].max_sizing_function.into_taffy(context, calc);
             let taffy_track = style_helpers::minmax(min, max);
             taffy::GridTemplateComponent::Single(taffy_track)
         } else {
@@ -494,8 +538,8 @@ impl RepeatedGridTrack {
                 .tracks
                 .iter()
                 .map(|track| {
-                    let min = track.min_sizing_function.into_taffy(context);
-                    let max = track.max_sizing_function.into_taffy(context);
+                    let min = track.min_sizing_function.into_taffy(context, calc);
+                    let max = track.max_sizing_function.into_taffy(context, calc);
                     style_helpers::minmax(min, max)
                 })
                 .collect();
@@ -518,7 +562,9 @@ mod tests {
     use bevy_math::Vec2;
     use bevy_text::{EmSize, RemSize, DEFAULT_REM_SIZE_PX};
 
+    use crate::calc::CalcSlots;
     use crate::BorderRadius;
+    use bevy_ecs::entity::Entity;
 
     use super::*;
 
@@ -604,7 +650,12 @@ mod tests {
             EmSize(DEFAULT_REM_SIZE_PX),
             RemSize(DEFAULT_REM_SIZE_PX),
         );
-        let taffy_style = from_node(&node, &viewport_values);
+        let mut slots = CalcSlots::default();
+        let taffy_style = from_node(
+            &node,
+            &viewport_values,
+            &mut slots.sink(Entity::PLACEHOLDER),
+        );
         assert_eq!(taffy_style.display, taffy::style::Display::Flex);
         assert_eq!(taffy_style.box_sizing, taffy::style::BoxSizing::ContentBox);
         assert_eq!(taffy_style.position, taffy::style::Position::Absolute);
@@ -756,6 +807,7 @@ mod tests {
     fn test_into_length_percentage() {
         use taffy::style::LengthPercentage;
         let context = LayoutContext::new(2.0, Vec2::new(800., 600.), EmSize(10.), RemSize(20.));
+        let mut slots = CalcSlots::default();
         let cases = [
             (Val::Auto, LengthPercentage::length(0.)),
             (Val::Percent(1.), LengthPercentage::percent(0.01)),
@@ -769,7 +821,10 @@ mod tests {
         ];
         for (val, length) in cases {
             assert!({
-                let lhs = val.into_length_percentage(&context).into_raw().value();
+                let lhs = val
+                    .into_length_percentage(&context, &mut slots.sink(Entity::PLACEHOLDER))
+                    .into_raw()
+                    .value();
                 let rhs = length.into_raw().value();
                 (lhs - rhs).abs() < 0.0001
             });

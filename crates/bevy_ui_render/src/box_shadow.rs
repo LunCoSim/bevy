@@ -313,16 +313,16 @@ pub fn extract_shadows(
                 continue;
             }
 
-            let resolve_val = |val, base, scale_factor| match val {
-                Val::Auto => 0.,
-                Val::Px(px) => px * scale_factor,
-                Val::Percent(percent) => percent / 100. * base,
-                Val::Vw(percent) => percent / 100. * ui_physical_viewport_size.x,
-                Val::Vh(percent) => percent / 100. * ui_physical_viewport_size.y,
-                Val::VMin(percent) => percent / 100. * ui_physical_viewport_size.min_element(),
-                Val::VMax(percent) => percent / 100. * ui_physical_viewport_size.max_element(),
-                Val::Em(em) => em * uinode.em_size.0 * scale_factor,
-                Val::Rem(rem) => rem * uinode.rem_size.0 * scale_factor,
+            // A shadow length of `auto` has no size.
+            let resolve_val = |val: Val, base, scale_factor| {
+                val.resolve(
+                    scale_factor,
+                    base,
+                    ui_physical_viewport_size,
+                    uinode.em_size,
+                    uinode.rem_size,
+                )
+                .unwrap_or(0.)
             };
 
             let spread_x = resolve_val(drop_shadow.spread_radius, uinode.size().x, scale_factor);

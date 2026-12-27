@@ -3,6 +3,8 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use taffy::NodeId;
 use taffy::{Style, TaffyTree, TraversePartialTree};
+
+use crate::calc::CalcSlots;
 use thiserror::Error;
 
 #[cfg(feature = "ghost_nodes")]
@@ -43,12 +45,20 @@ impl From<NodeId> for LayoutNode {
 
 pub(crate) struct UiTree<T>(TaffyTree<T>);
 
-#[expect(unsafe_code, reason = "TaffyTree is safe as long as calc is not used")]
-// SAFETY: Taffy Tree becomes thread unsafe when you use the calc feature, which we do not implement
+#[expect(
+    unsafe_code,
+    reason = "TaffyTree is safe while its calc values are not pointers"
+)]
+// SAFETY: Taffy marks a tree with calc values thread unsafe because a calc value may point into
+// memory. Here a calc value is a slot number in `CalcSlots` (see `calc.rs`), never dereferenced.
 unsafe impl Send for UiTree<NodeMeasure> {}
 
-#[expect(unsafe_code, reason = "TaffyTree is safe as long as calc is not used")]
-// SAFETY: Taffy Tree becomes thread unsafe when you use the calc feature, which we do not implement
+#[expect(
+    unsafe_code,
+    reason = "TaffyTree is safe while its calc values are not pointers"
+)]
+// SAFETY: Taffy marks a tree with calc values thread unsafe because a calc value may point into
+// memory. Here a calc value is a slot number in `CalcSlots` (see `calc.rs`), never dereferenced.
 unsafe impl Sync for UiTree<NodeMeasure> {}
 
 impl<T> Deref for UiTree<T> {
@@ -70,6 +80,8 @@ pub struct UiSurface {
     pub(super) entity_to_taffy: EntityHashMap<LayoutNode>,
     pub(super) taffy: UiTree<NodeMeasure>,
     taffy_children_scratch: Vec<NodeId>,
+    /// The `calc()` lengths the Taffy styles refer to.
+    pub(super) calc: CalcSlots,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
 }
@@ -104,6 +116,7 @@ impl Default for UiSurface {
             entity_to_taffy: Default::default(),
             taffy,
             taffy_children_scratch: Vec::new(),
+            calc: CalcSlots::default(),
             #[cfg(feature = "ghost_nodes")]
             dirty_ghost_children_scratch: EntityHashSet::new(),
         }
@@ -121,6 +134,8 @@ impl UiSurface {
         mut new_node_context: Option<NodeMeasure>,
     ) {
         let taffy = &mut self.taffy;
+        self.calc.release(entity);
+        let style = convert::from_node(node, layout_context, &mut self.calc.sink(entity));
 
         match self.entity_to_taffy.entry(entity) {
             Entry::Occupied(entry) => {
@@ -131,15 +146,13 @@ impl UiSurface {
                         .unwrap();
                 }
 
-                taffy
-                    .set_style(taffy_node.id, convert::from_node(node, layout_context))
-                    .unwrap();
+                taffy.set_style(taffy_node.id, style).unwrap();
             }
             Entry::Vacant(entry) => {
                 let taffy_node = if let Some(measure) = new_node_context.take() {
-                    taffy.new_leaf_with_context(convert::from_node(node, layout_context), measure)
+                    taffy.new_leaf_with_context(style, measure)
                 } else {
-                    taffy.new_leaf(convert::from_node(node, layout_context))
+                    taffy.new_leaf(style)
                 };
                 entry.insert(taffy_node.unwrap().into());
             }
@@ -237,8 +250,9 @@ impl UiSurface {
             height: taffy::style::AvailableSpace::Definite(render_target_resolution.y as f32),
         };
 
+        let calc = &self.calc;
         self.taffy
-            .compute_layout_with_measure(
+            .compute_layout_with_measure_and_calc(
                 implicit_viewport_node,
                 available_space,
                 |layout_input: taffy::LayoutInput,
@@ -249,7 +263,7 @@ impl UiSurface {
                     taffy::compute_leaf_layout(
                         layout_input,
                         style,
-                        |_, _| 0.0,
+                        |word, basis| calc.resolve(word, basis),
                         |known_dimensions, available_space| {
                             context
                                 .map(|ctx| {
@@ -282,6 +296,7 @@ impl UiSurface {
                         },
                     )
                 },
+                |word, basis| calc.resolve(word, basis),
             )
             .unwrap();
     }
@@ -289,6 +304,7 @@ impl UiSurface {
     /// Removes each entity from the internal map and then removes their associated nodes from taffy
     pub fn remove_entities(&mut self, entities: impl IntoIterator<Item = Entity>) {
         for entity in entities {
+            self.calc.release(entity);
             if let Some(node) = self.entity_to_taffy.remove(&entity) {
                 if let Some(parent_node) = self.taffy.parent(node.id) {
                     let _ = self.taffy.remove_child(parent_node, node.id);

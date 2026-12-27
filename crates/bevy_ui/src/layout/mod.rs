@@ -2605,6 +2605,70 @@ mod tests {
     }
 
     #[test]
+    fn calc_lengths_follow_their_parent_and_are_released_with_the_node() {
+        use crate::{CalcExpression, CalcLength};
+
+        let mut app = setup_ui_test_app();
+        let length = |val| CalcExpression::Length(val);
+        // calc(100% - 20px) wide, min(50%, 2rem) high.
+        let width = CalcLength::new(CalcExpression::Sum(vec![
+            length(Val::Percent(100.)),
+            CalcExpression::Scaled(Box::new(length(Val::Px(20.))), -1.),
+        ]))
+        .unwrap();
+        let height = CalcLength::new(CalcExpression::Min(vec![
+            length(Val::Percent(50.)),
+            length(Val::Rem(2.)),
+        ]))
+        .unwrap();
+
+        let world = app.world_mut();
+        let parent = world
+            .spawn(Node {
+                width: Val::Px(300.),
+                height: Val::Px(100.),
+                ..default()
+            })
+            .id();
+        let child = world
+            .spawn((
+                Node {
+                    width: Val::Calc(width),
+                    height: Val::Calc(height),
+                    padding: UiRect::left(Val::Calc(width)),
+                    ..default()
+                },
+                ChildOf(parent),
+            ))
+            .id();
+
+        app.update();
+        let size = |app: &App| app.world().get::<ComputedNode>(child).unwrap().size();
+        // 2rem is 40px, below half the parent's 100px height.
+        assert_eq!(size(&app), Vec2::new(280., 40.));
+        // Padding percentages refer to the parent's width, like `Val::Percent`.
+        assert_eq!(
+            app.world()
+                .get::<ComputedNode>(child)
+                .unwrap()
+                .padding
+                .min_inset
+                .x,
+            280.
+        );
+
+        app.world_mut().get_mut::<Node>(parent).unwrap().width = Val::Px(500.);
+        app.world_mut().get_mut::<Node>(parent).unwrap().height = Val::Px(60.);
+        app.update();
+        assert_eq!(size(&app), Vec2::new(480., 30.));
+
+        app.world_mut().entity_mut(child).despawn();
+        app.update();
+        let surface = app.world().resource::<UiSurface>();
+        assert!(!surface.calc.holds(child));
+    }
+
+    #[test]
     fn em_and_rem_sized_nodes_are_updated_on_changes_to_em_and_rem_sizes() {
         let mut app = setup_ui_test_app();
 

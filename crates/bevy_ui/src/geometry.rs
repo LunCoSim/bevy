@@ -2,6 +2,8 @@ use bevy_math::{MismatchedUnitsError, StableInterpolate as _, TryStableInterpola
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_text::{EmSize, FontSize, RemSize};
 use bevy_utils::default;
+
+use crate::{CalcContext, CalcLength};
 use core::ops::{Div, DivAssign, Mul, MulAssign, Neg};
 use thiserror::Error;
 
@@ -65,6 +67,9 @@ pub enum Val {
     /// Unlike [`Val::Em`] this ignores the node's own font size, so it means the same
     /// length anywhere in the hierarchy. Resolved from the [`RemSize`] resource.
     Rem(f32),
+    /// A length computed from lengths in several units, as CSS `calc()`, `min()`, `max()` and
+    /// `clamp()` compute it. Percentages in it refer to the same basis as [`Val::Percent`].
+    Calc(CalcLength),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -137,6 +142,11 @@ impl core::str::FromStr for Val {
 
 impl PartialEq for Val {
     fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Calc(a), Self::Calc(b)) => return a == b,
+            (Self::Calc(_), _) | (_, Self::Calc(_)) => return false,
+            _ => {}
+        }
         let same_unit = matches!(
             (self, other),
             (Self::Auto, Self::Auto)
@@ -179,7 +189,7 @@ impl Val {
     /// `Val::Rem(4.0)` both return `4.0`. Use [`Val::resolve`] for a length in pixels.
     const fn inner(self) -> Option<f32> {
         match self {
-            Self::Auto => None,
+            Self::Auto | Self::Calc(_) => None,
             Self::Px(v)
             | Self::Percent(v)
             | Self::Vw(v)
@@ -400,6 +410,7 @@ impl Mul<f32> for Val {
             Val::VMax(value) => Val::VMax(value * rhs),
             Val::Em(value) => Val::Em(value * rhs),
             Val::Rem(value) => Val::Rem(value * rhs),
+            Val::Calc(length) => Val::Calc(length.scaled(rhs)),
         }
     }
 }
@@ -416,6 +427,7 @@ impl MulAssign<f32> for Val {
             | Val::VMax(value)
             | Val::Em(value)
             | Val::Rem(value) => *value *= rhs,
+            Val::Calc(length) => *length = length.scaled(rhs),
         }
     }
 }
@@ -434,6 +446,7 @@ impl Div<f32> for Val {
             Val::VMax(value) => Val::VMax(value / rhs),
             Val::Em(value) => Val::Em(value / rhs),
             Val::Rem(value) => Val::Rem(value / rhs),
+            Val::Calc(length) => Val::Calc(length.scaled(1.0 / rhs)),
         }
     }
 }
@@ -450,6 +463,7 @@ impl DivAssign<f32> for Val {
             | Val::VMax(value)
             | Val::Em(value)
             | Val::Rem(value) => *value /= rhs,
+            Val::Calc(length) => *length = length.scaled(1.0 / rhs),
         }
     }
 }
@@ -468,6 +482,7 @@ impl Neg for Val {
             Val::VMax(value) => Val::VMax(-value),
             Val::Em(value) => Val::Em(-value),
             Val::Rem(value) => Val::Rem(-value),
+            Val::Calc(length) => Val::Calc(length.scaled(-1.0)),
         }
     }
 }
@@ -485,7 +500,7 @@ impl Val {
     /// `physical_target_size`, `em_size`, and `rem_size` context values.
     ///
     /// Returns a [`ValArithmeticError::NonEvaluable`] if the [`Val`] is impossible to resolve into a concrete value.
-    pub const fn resolve(
+    pub fn resolve(
         self,
         scale_factor: f32,
         physical_base_value: f32,
@@ -506,6 +521,15 @@ impl Val {
             }
             Val::Em(value) => Ok(value * em_size.0 * scale_factor),
             Val::Rem(value) => Ok(value * rem_size.0 * scale_factor),
+            Val::Calc(length) => Ok(length.resolve(
+                physical_base_value,
+                &CalcContext {
+                    scale_factor,
+                    physical_size: physical_target_size,
+                    em_size: em_size.0,
+                    rem_size: rem_size.0,
+                },
+            )),
             Val::Auto => Err(ValArithmeticError::NonEvaluable),
         }
     }
@@ -519,7 +543,8 @@ impl From<Val> for FontSize {
     /// size instead to avoid the circularity.
     fn from(val: Val) -> Self {
         match val {
-            Val::Auto => FontSize::Rem(1.),
+            // A calculation has no percentage basis for a font size; like `auto`, it is 1rem.
+            Val::Auto | Val::Calc(_) => FontSize::Rem(1.),
             Val::Px(px) => FontSize::Px(px),
             Val::Percent(percent) => FontSize::Rem(percent / 100.),
             Val::Vw(vw) => FontSize::Vw(vw),
@@ -553,6 +578,7 @@ impl TryStableInterpolate for Val {
             (Val::Em(a), Val::Em(b)) => Ok(Val::Em(a.interpolate_stable(b, t))),
             (Val::Rem(a), Val::Rem(b)) => Ok(Val::Rem(a.interpolate_stable(b, t))),
             (Val::Auto, Val::Auto) => Ok(Val::Auto),
+            (Val::Calc(a), Val::Calc(b)) if a == b => Ok(Val::Calc(*a)),
             _ => Err(MismatchedUnitsError),
         }
     }
