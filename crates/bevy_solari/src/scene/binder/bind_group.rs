@@ -56,10 +56,15 @@ fn buffer_bindings<'a>(
     buffers: &'a RetainedBindingArray<BufferId, Buffer>,
     dummy: &'a Buffer,
 ) -> Vec<BufferBinding<'a>> {
-    buffers
+    let mut bindings: Vec<_> = buffers
         .iter()
         .map(|buffer| buffer.unwrap_or(dummy).as_entire_buffer_binding())
-        .collect()
+        .collect();
+    // A scene that never had an instance has no slots, and a binding array may not be empty
+    if bindings.is_empty() {
+        bindings.push(dummy.as_entire_buffer_binding());
+    }
+    bindings
 }
 
 impl RaytracingSceneBindings {
@@ -325,12 +330,13 @@ pub fn prepare_raytracing_scene_bind_group(
     );
     bindings.bind_group = None;
 
-    if bindings.instances.live_count == 0 {
+    let realtime = needs_previous_frame_data.is_some();
+    if !bindings.instances.is_traceable(realtime) {
         return;
     }
     // Realtime lighting packs light ids into its reservoirs and has no id for "no light". The path
     // tracer needs none: a scene without lights is still lit by its environment map.
-    if needs_previous_frame_data.is_some() && bindings.lights.index.is_empty() {
+    if realtime && bindings.lights.index.is_empty() {
         return;
     }
     if bindings.tlas.structures[bindings.tlas.current_index].is_none() {

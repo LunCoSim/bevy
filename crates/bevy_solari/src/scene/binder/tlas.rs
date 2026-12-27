@@ -89,6 +89,16 @@ fn tlas_capacity_for(instance_count: u32) -> u32 {
     capacity
 }
 
+/// Whether a structure over `slot_count` instance slots has to be built this frame.
+///
+/// Slots are never given back, so a scene without any has not had an instance yet. A single
+/// structure is then built once, so that rays have something to miss, and stays right. While
+/// `double_buffered` it is not built at all: nothing traces an empty scene then, and an unbuilt
+/// TLAS could resurface as a later previous-frame entry.
+fn tlas_needs_build(slot_count: u32, double_buffered: bool, built: bool) -> bool {
+    slot_count > 0 || !(double_buffered || built)
+}
+
 /// The TLAS and its capacity state, double buffered only while something traces last frame's.
 ///
 /// An acceleration structure is only bindable once it has been built. Nothing here owns a BLAS:
@@ -162,21 +172,18 @@ impl TlasState {
         // Free the retained structure as soon as nothing wants it
         self.set_double_buffered(double_buffered, bind_groups);
 
-        // An empty scene must not allocate an unbuilt TLAS that could resurface as a later
-        // previous-frame entry
-        if !build_ready || instances.slots.high_water_mark() == 0 {
+        let instance_count = instances.slots.high_water_mark();
+        if !build_ready || !self.needs_build(instance_count) {
             return;
         }
 
         debug_assert!(
-            instances.slots.high_water_mark() < 1 << TLAS_CUSTOM_DATA_BITS,
-            "instance slot count {} does not fit in a TLAS instance's custom data",
-            instances.slots.high_water_mark()
+            instance_count < 1 << TLAS_CUSTOM_DATA_BITS,
+            "instance slot count {instance_count} does not fit in a TLAS instance's custom data",
         );
 
         // Secure every build input before committing the swap. Neither buffer exists on the
         // wgpu-core path, which builds from instances written into the TLAS itself.
-        let instance_count = instances.slots.high_water_mark();
         if self.raw.is_some() {
             self.reserve_instance_descriptors(instance_count, render_device);
             self.reserve_tlas_scratch(render_device);
@@ -190,6 +197,15 @@ impl TlasState {
         }
         let current_index = self.current_index;
         self.reserve_tlas(current_index, instance_count, render_device, bind_groups);
+    }
+
+    /// Whether this frame has to build the current structure for `slot_count` instance slots.
+    fn needs_build(&self, slot_count: u32) -> bool {
+        tlas_needs_build(
+            slot_count,
+            self.double_buffered,
+            self.built[self.current_index],
+        )
     }
 
     /// Switches between retaining last frame's structure and rebuilding a single one in place,
@@ -339,6 +355,13 @@ pub fn build_raytracing_tlas(
     let bindings = &mut *bindings;
     let current_index = bindings.tlas.current_index;
 
+    if !bindings
+        .tlas
+        .needs_build(bindings.instances.slots.high_water_mark())
+    {
+        return;
+    }
+
     let built = match bindings.tlas.raw {
         Some(backend) => {
             setup_tlas_instances(bindings, &pipeline_cache, &pipeline, &mut render_context)
@@ -388,10 +411,6 @@ fn setup_tlas_instances(
     };
 
     let slot_count = bindings.instances.slots.high_water_mark();
-    if slot_count == 0 {
-        return false;
-    }
-
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let command_encoder = render_context.command_encoder();
@@ -482,11 +501,6 @@ fn build_tlas_through_wgpu_core(
     blas_manager: &BlasManager,
     render_context: &mut RenderContext,
 ) -> bool {
-    // An empty scene leaves the index unswapped, so whatever is here belongs to an earlier frame
-    // and is still being traced as the previous one
-    if bindings.instances.slots.high_water_mark() == 0 {
-        return false;
-    }
     let current_index = bindings.tlas.current_index;
     let Some(tlas) = bindings.tlas.structures[current_index].as_mut() else {
         return false;
@@ -522,7 +536,28 @@ fn build_tlas_through_wgpu_core(
 
 #[cfg(test)]
 mod tests {
-    use super::{tlas_capacity_for, TLAS_MIN_CAPACITY};
+    use super::{tlas_capacity_for, tlas_needs_build, TLAS_MIN_CAPACITY};
+
+    #[test]
+    fn a_scene_that_never_had_an_instance_is_built_once() {
+        assert!(tlas_needs_build(0, false, false));
+        assert!(!tlas_needs_build(0, false, true));
+    }
+
+    #[test]
+    fn a_scene_that_never_had_an_instance_has_no_previous_frame() {
+        assert!(!tlas_needs_build(0, true, false));
+        assert!(!tlas_needs_build(0, true, true));
+    }
+
+    #[test]
+    fn a_scene_with_slots_is_built_every_frame() {
+        for double_buffered in [false, true] {
+            for built in [false, true] {
+                assert!(tlas_needs_build(1, double_buffered, built));
+            }
+        }
+    }
 
     #[test]
     fn tlas_capacity_grows_geometrically_at_boundaries() {

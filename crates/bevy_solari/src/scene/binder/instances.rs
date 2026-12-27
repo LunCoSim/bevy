@@ -88,7 +88,8 @@ pub struct InstanceState {
     pub blas_refs: AtomicSparseBufferVec<GpuBlasRef>,
     pub slots: IndexAllocator,
     records: EntityHashMap<Instance>,
-    pub live_count: u32,
+    /// How many instances a ray can hit.
+    live_count: u32,
     pub pending_refresh: EntityHashSet,
     mesh_instances: HashMap<AssetId<Mesh>, EntityHashSet>,
     pub material_instances: HashMap<AssetId<StandardMaterial>, EntityHashSet>,
@@ -124,6 +125,15 @@ impl InstanceState {
             (self.blas_refs.get(slot) != GpuBlasRef::NONE)
                 .then(|| (slot, instance.mesh, self.transforms.get(slot).rows()))
         })
+    }
+
+    /// Whether the scene can be traced.
+    ///
+    /// Realtime lighting needs an instance to hit. The path tracer also traces a scene without
+    /// instances: every ray misses, and media, lights and the environment map act as usual. A scene
+    /// whose instances all still wait for their assets is not such a scene.
+    pub fn is_traceable(&self, realtime: bool) -> bool {
+        self.live_count > 0 || (!realtime && self.records.is_empty())
     }
 
     /// Queues every instance using `material_id` to be re-resolved.
@@ -430,6 +440,58 @@ impl RaytracingSceneBindings {
         if let Some(instance) = self.instances.records.get(&entity) {
             self.instances
                 .write_transforms(instance.slot, transform, previous_frame_transform);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adds an instance that waits for its assets, as `refresh_instance` leaves it.
+    fn add_waiting(instances: &mut InstanceState, entity: Entity) -> u32 {
+        let slot = instances.slots.allocate();
+        instances.reserve_slot(slot);
+        instances.records.insert(
+            entity,
+            Instance {
+                slot,
+                mesh: AssetId::default(),
+                material: AssetId::default(),
+                buffers: None,
+            },
+        );
+        instances.pending_refresh.insert(entity);
+        slot
+    }
+
+    #[test]
+    fn only_the_path_tracer_traces_a_scene_without_instances() {
+        let instances = InstanceState::new();
+        assert!(instances.is_traceable(false));
+        assert!(!instances.is_traceable(true));
+    }
+
+    #[test]
+    fn a_scene_is_traceable_from_none_to_some_and_back() {
+        let mut instances = InstanceState::new();
+        let mut lights = LightState::new();
+        let entity = Entity::from_raw_u32(1).unwrap();
+
+        for _ in 0..2 {
+            let slot = add_waiting(&mut instances, entity);
+            assert!(!instances.is_traceable(false), "its only instance waits");
+            assert!(!instances.is_traceable(true));
+
+            instances.set_blas_ref(slot, GpuBlasRef(1));
+            assert!(instances.is_traceable(false));
+            assert!(instances.is_traceable(true));
+
+            instances.remove_instances(&mut lights, [entity]);
+            assert!(instances.is_traceable(false));
+            assert!(!instances.is_traceable(true));
+            assert_eq!(instances.drawable().count(), 0);
+            assert_eq!(instances.slots.high_water_mark(), 1);
         }
     }
 }
