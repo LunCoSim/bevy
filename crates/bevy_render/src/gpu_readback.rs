@@ -2,8 +2,8 @@ use crate::{
     extract_component::ExtractComponentPlugin,
     render_asset::RenderAssets,
     render_resource::{
-        Buffer, BufferUsages, CommandEncoder, Extent3d, TexelCopyBufferLayout, Texture,
-        TextureFormat,
+        Buffer, BufferAsyncError, BufferUsages, CommandEncoder, Extent3d, TexelCopyBufferLayout,
+        Texture, TextureFormat,
     },
     renderer::RenderDevice,
     storage::{GpuShaderBuffer, ShaderBuffer},
@@ -79,7 +79,8 @@ impl Plugin for GpuReadbackPlugin {
 /// A component that registers the wrapped handle for gpu readback, either a texture or a buffer.
 ///
 /// Data is read asynchronously and will be triggered on the entity via the [`ReadbackComplete`] event
-/// when complete. If this component is not removed, the readback will be attempted every frame
+/// when complete, or [`ReadbackFailed`] if the data could not be read. If this component is not
+/// removed, the readback will be attempted every frame
 #[derive(Component, ExtractComponent, Clone, Debug, FromTemplate)]
 #[extract_app(RenderApp)]
 pub enum Readback {
@@ -170,6 +171,17 @@ impl ReadbackComplete {
     }
 }
 
+/// An event that is triggered when a gpu readback could not be completed because its buffer
+/// could not be mapped, for example after the device is lost.
+///
+/// No [`ReadbackComplete`] is triggered for that readback.
+#[derive(EntityEvent, Debug)]
+pub struct ReadbackFailed {
+    pub entity: Entity,
+    /// Why the buffer could not be mapped.
+    pub error: BufferAsyncError,
+}
+
 #[derive(Resource)]
 struct GpuReadbackMaxUnusedFrames(usize);
 
@@ -228,6 +240,14 @@ impl GpuReadbackBufferPool {
         }
     }
 
+    // Removes a buffer whose mapping failed. `wgpu` still counts its range as mapped, so every
+    // later mapping of it would fail too
+    fn discard_buffer(&mut self, buffer: &Buffer) {
+        if let Some(buffers) = self.buffers.get_mut(&buffer.size()) {
+            buffers.retain(|x| x.buffer.id() != buffer.id());
+        }
+    }
+
     fn update(&mut self, max_unused_frames: usize) {
         for (_, buffers) in &mut self.buffers {
             // Tick all the buffers
@@ -268,8 +288,8 @@ struct GpuReadback {
     pub entity: Entity,
     pub src: ReadbackSource,
     pub buffer: Buffer,
-    pub rx: Receiver<(Entity, Buffer, Vec<u8>)>,
-    pub tx: Sender<(Entity, Buffer, Vec<u8>)>,
+    pub rx: Receiver<(Entity, Buffer, Result<Vec<u8>, BufferAsyncError>)>,
+    pub tx: Sender<(Entity, Buffer, Result<Vec<u8>, BufferAsyncError>)>,
 }
 
 fn sync_readbacks(
@@ -279,9 +299,17 @@ fn sync_readbacks(
     max_unused_frames: Res<GpuReadbackMaxUnusedFrames>,
 ) {
     readbacks.mapped.retain(|readback| {
-        if let Ok((entity, buffer, data)) = readback.rx.try_recv() {
-            main_world.trigger(ReadbackComplete { data, entity });
-            buffer_pool.return_buffer(&buffer);
+        if let Ok((entity, buffer, result)) = readback.rx.try_recv() {
+            match result {
+                Ok(data) => {
+                    main_world.trigger(ReadbackComplete { data, entity });
+                    buffer_pool.return_buffer(&buffer);
+                }
+                Err(error) => {
+                    main_world.trigger(ReadbackFailed { entity, error });
+                    buffer_pool.discard_buffer(&buffer);
+                }
+            }
             false
         } else {
             true
@@ -406,12 +434,14 @@ fn map_buffers(mut readbacks: ResMut<GpuReadbacks>) {
         let buffer = readback.buffer.clone();
         let tx = readback.tx.clone();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            res.expect("Failed to map buffer");
-            let buffer_slice = buffer.slice(..);
-            let data = buffer_slice.get_mapped_range().unwrap();
-            let result = Vec::from(&*data);
-            drop(data);
-            buffer.unmap();
+            let result = res.map(|()| {
+                let buffer_slice = buffer.slice(..);
+                let data = buffer_slice.get_mapped_range().unwrap();
+                let result = Vec::from(&*data);
+                drop(data);
+                buffer.unmap();
+                result
+            });
             if let Err(e) = tx.try_send((entity, buffer, result)) {
                 debug!("Failed to send readback result: {}", e);
             }
