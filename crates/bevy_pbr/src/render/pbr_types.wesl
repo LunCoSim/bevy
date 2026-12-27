@@ -81,7 +81,8 @@ fn standard_material_new() -> StandardMaterial {
     material.attenuation_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     material.clearcoat = 0.0;
     material.clearcoat_perceptual_roughness = 0.0;
-    material.flags = STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE;
+    // As `StandardMaterial::default()`: a surface receives fog and the air of its planet.
+    material.flags = STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE | STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
     material.alpha_cutoff = 0.5;
     material.parallax_depth_scale = 0.1;
     material.max_parallax_layer_count = 16.0;
