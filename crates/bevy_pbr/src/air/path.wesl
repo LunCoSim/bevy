@@ -37,17 +37,12 @@ struct Air {
     multiple_size: vec2<u32>,
 }
 
-// Over this length, in metres, the height of a straight ray bends by 8 cm, and one step is exact.
-const AIR_ONE_STEP_LENGTH = 2000.0;
-
 /// The part of a ray inside the air, in metres along the ray.
 struct AirSpan {
     start: f32,
     end: f32,
     /// Where the air is densest
     densest: f32,
-    /// To each side of it, shorter toward it
-    steps: u32,
 }
 
 /// Metres above the datum. The result has the precision of the distance from the camera and not of
@@ -70,30 +65,18 @@ fn vertical_cosine(air: Air, position: vec3<f32>, height: f32, direction: vec3<f
     return clamp((dot(position - air.eye, direction) + to_eye * dot(air.up, direction)) / (air.ground_radius + height), -1.0, 1.0);
 }
 
-fn air_span(air: Air, origin: vec3<f32>, direction: vec3<f32>, distance: f32, steps_to_a_side: u32) -> AirSpan {
+fn air_span(air: Air, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> AirSpan {
     let height = air_height(air, origin);
     // The ray, measured from its point nearest to the centre of the planet
     let along = (air.ground_radius + height) * vertical_cosine(air, origin, height, direction);
     // Of half the chord through the shell, squared
     let chord = (air.top_height - height) * (2.0 * air.ground_radius + height + air.top_height) + along * along;
-    if !(chord > 0.0) { return AirSpan(0.0, 0.0, 0.0, 0u); }
+    if !(chord > 0.0) { return AirSpan(0.0, 0.0, 0.0); }
     let half_chord = sqrt(chord);
     let start = max(-along - half_chord, 0.0);
     let end = min(half_chord - along, distance);
-    if !(end > start) { return AirSpan(0.0, 0.0, 0.0, 0u); }
-    let steps = select(steps_to_a_side, 1u, end - start < AIR_ONE_STEP_LENGTH);
-    return AirSpan(start, end, clamp(-along, start, end), steps);
-}
-
-/// The end of step `i` of the `2 * span.steps`. Steps to a side without a length end where they start.
-fn air_step_end(span: AirSpan, i: u32) -> f32 {
-    let steps = f32(span.steps);
-    if i < span.steps {
-        let left = 1.0 - f32(i + 1u) / steps;
-        return span.densest - (span.densest - span.start) * left * left;
-    }
-    let part = f32(i + 1u - span.steps) / steps;
-    return span.densest + (span.end - span.densest) * part * part;
+    if !(end > start) { return AirSpan(0.0, 0.0, 0.0); }
+    return AirSpan(start, end, clamp(-along, start, end));
 }
 
 /// The mean of exp(-s) for s from 0 to x.
@@ -129,19 +112,62 @@ fn air_optical_depth(air: Air, column: vec3<f32>) -> vec3<f32> {
     return column.x * air.gas_scattering + column.y * air.aerosol_extinction + column.z * air.ozone_absorption;
 }
 
-/// The optical depth of the air over `distance` metres from `origin`.
-fn air_depth_along(air: Air, origin: vec3<f32>, direction: vec3<f32>, distance: f32, steps_to_a_side: u32) -> vec3<f32> {
-    let span = air_span(air, origin, direction, distance, steps_to_a_side);
-    var column = vec3(0.0);
-    var previous = span.start;
-    var previous_height = air_height(air, origin + previous * direction);
-    for (var i = 0u; i < 2u * span.steps; i++) {
-        let next = air_step_end(span, i);
-        if !(next > previous) { continue; }
-        let height = air_height(air, origin + next * direction);
-        column += air_column(air, previous_height, height, next - previous);
-        previous = next;
-        previous_height = height;
+/// The integral of exp(-t^2 - 2 u t) over t from 0 on, for u from 0 on. Within 0.006 %.
+fn exponential_tail(u: vec2<f32>) -> vec2<f32> {
+    let q = (1.2732395 + u * (1.5823463 + 0.7248143 * u)) / (1.0 + u * (0.7612535 + 0.3624071 * u));
+    return 1.0 / (u + sqrt(u * u + q));
+}
+
+/// The optical depth of the air over a part of a ray, without steps.
+///
+/// Around its densest point the height of a straight ray over a sphere is a parabola of the distance
+/// from there. It departs from it only where the ray has left the dense air, so the integral of an
+/// exponential density has a closed form, to each side of that point. The transmittance is within
+/// 0.0005 of the exact one, from the ground to orbit.
+fn air_depth_over(air: Air, origin: vec3<f32>, direction: vec3<f32>, span: AirSpan) -> vec3<f32> {
+    let densest = origin + span.densest * direction;
+    let height = air_height(air, densest);
+    // The height at a distance s to a side is height + s (slope + s bend / 2). A ray that goes
+    // straight up has no bend, and the least one here is lost in the slope
+    let slope = abs(vertical_cosine(air, densest, height, direction));
+    let bend = max((1.0 - slope) * (1.0 + slope), 1.0e-6) / (air.ground_radius + height);
+    let before = span.densest - span.start;
+    let after = span.end - span.densest;
+    let lengths = vec2(max(before, after), min(before, after));
+
+    // Gas and aerosol
+    let scales = vec2(air.gas_scale_height, air.aerosol_scale_height);
+    let rate = sqrt(0.5 * bend / scales);
+    let first = 0.5 * slope / (scales * rate);
+    let whole = exponential_tail(first);
+    let risen = lengths.x * (slope + 0.5 * bend * lengths.x);
+    var parts = max(whole - exp(-risen / scales) * exponential_tail(first + rate * lengths.x), vec2(0.0));
+    // Only a ray with its densest point between its ends has two sides
+    if lengths.y > 0.0 {
+        let risen = lengths.y * (slope + 0.5 * bend * lengths.y);
+        parts += max(whole - exp(-risen / scales) * exponential_tail(first + rate * lengths.y), vec2(0.0));
     }
-    return air_optical_depth(air, column);
+    let column = exp(-max(height, 0.0) / scales) / rate * parts;
+    var depth = column.x * air.gas_scattering + column.y * air.aerosol_extinction;
+
+    if height + risen > air.ozone_center - air.ozone_half_width {
+        depth += air.ozone_absorption * ozone_column(air, height, slope, bend, lengths);
+    }
+    return depth;
+}
+
+/// Metres at the density of the datum that hold as much ozone as both sides of the densest point of a
+/// ray, for the heights of `air_depth_over`.
+fn ozone_column(air: Air, height: f32, slope: f32, bend: f32, lengths: vec2<f32>) -> f32 {
+    // Where the ray comes to the lower end, the centre and the upper end of the ozone
+    let rise = max(air.ozone_center + air.ozone_half_width * vec3(-1.0, 0.0, 1.0) - height, vec3(0.0));
+    let way = 2.0 * rise / max(slope + sqrt(slope * slope + 2.0 * bend * rise), vec3(1.0e-9));
+    var column = 0.0;
+    for (var side = 0u; side < 2u; side++) {
+        let at = min(way, vec3(lengths[side]));
+        // The integral of the height over the centre
+        let area = at * (height - air.ozone_center + at * (0.5 * slope + at * bend / 6.0));
+        column += max(at.z - at.x + (2.0 * area.y - area.x - area.z) / air.ozone_half_width, 0.0);
+    }
+    return column;
 }

@@ -33,7 +33,7 @@ fn light_volume(@builtin(global_invocation_id) texel: vec3<u32>) {
     let origin = (view.world_from_view * start).xyz;
 
     let layers = air_layers(air, air_height(air, view.world_position));
-    let span = air_span(air, origin, direction, 1.0e9, 1u);
+    let span = air_span(air, origin, direction, 1.0e9);
     // Rays past the air have no light and no weight, so that their neighbours keep theirs
     let weight = select(0.0, 1.0, span.end > span.start);
     let phases = air_phases(air, direction);
