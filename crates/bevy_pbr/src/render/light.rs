@@ -1046,6 +1046,16 @@ struct ShadowTextureArray {
     sampling_view: TextureView,
 }
 
+impl ShadowTextureAllocations {
+    /// Whether a layer belongs to one of the current textures.
+    pub(crate) fn contains(&self, layer: &ShadowMapLayer) -> bool {
+        [&self.point, &self.directional]
+            .into_iter()
+            .flatten()
+            .any(|array| array.texture.id() == layer.texture)
+    }
+}
+
 fn retain_shadow_array<'a>(
     slot: &'a mut Option<ShadowTextureArray>,
     render_device: &RenderDevice,
@@ -1067,16 +1077,19 @@ fn retain_shadow_array<'a>(
     slot.as_ref().unwrap()
 }
 
-/// A local shadow view must still address the exact texture and array layer
-/// sampled by the current light index, even if none of the light's fields changed.
+/// A layer of a shadow map texture.
+///
+/// A shadow view of a point or spot light lives across frames, but must still
+/// address the exact texture and array layer that the current light index
+/// samples, even if none of the light's fields changed.
 #[doc(hidden)]
-#[derive(Component, Clone, Copy, PartialEq, Eq)]
-pub struct LocalShadowAllocation {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ShadowMapLayer {
     texture: TextureId,
     layer: u32,
 }
 
-impl LocalShadowAllocation {
+impl ShadowMapLayer {
     fn point(texture: TextureId, light_index: usize, face: usize) -> Self {
         Self {
             texture,
@@ -1084,7 +1097,11 @@ impl LocalShadowAllocation {
         }
     }
 
-    fn spot(texture: TextureId, cascades: usize, light_index: usize) -> Self {
+    fn directional(texture: TextureId, layer: u32) -> Self {
+        Self { texture, layer }
+    }
+
+    pub(crate) fn spot(texture: TextureId, cascades: usize, light_index: usize) -> Self {
         Self {
             texture,
             layer: (cascades + light_index) as u32,
@@ -1095,6 +1112,9 @@ impl LocalShadowAllocation {
 #[derive(Component)]
 pub struct ShadowView {
     pub depth_attachment: DepthStencilViewAttachment,
+    /// The layer that `depth_attachment` is a view of.
+    #[doc(hidden)]
+    pub layer: ShadowMapLayer,
     pub pass_name: String,
 }
 
@@ -1221,7 +1241,7 @@ pub fn prepare_lights(
         Option<Res<RenderClusteredDecals>>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
-        Query<(&ShadowView, Option<&LocalShadowAllocation>)>,
+        Query<&ShadowView>,
         ResMut<LightKeyCache>,
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
@@ -1727,7 +1747,7 @@ pub fn prepare_lights(
                 .iter()
                 .enumerate()
                 .any(|(face, view)| {
-                    let expected = LocalShadowAllocation::point(
+                    let expected = ShadowMapLayer::point(
                         point_light_depth_texture.texture.id(),
                         light_index,
                         face,
@@ -1735,8 +1755,8 @@ pub fn prepare_lights(
                     existing_shadow_views
                         .get(*view)
                         .ok()
-                        .and_then(|(_, lease)| lease)
-                        != Some(&expected)
+                        .map(|shadow_view| shadow_view.layer)
+                        != Some(expected)
                 })
         {
             // Update the point shadow maps when their inputs or allocation change.
@@ -1821,8 +1841,8 @@ pub fn prepare_lights(
             || existing_shadow_views
                 .get(point_and_spot_light_view_entities.0[0])
                 .ok()
-                .and_then(|(_, lease)| lease)
-                != Some(&LocalShadowAllocation::spot(
+                .map(|shadow_view| shadow_view.layer)
+                != Some(ShadowMapLayer::spot(
                     directional_light_depth_texture.texture.id(),
                     num_directional_cascades_enabled,
                     light_index,
@@ -2121,6 +2141,10 @@ pub fn prepare_lights(
                     None,
                 );
 
+                let layer = ShadowMapLayer::directional(
+                    directional_light_depth_texture.texture.id(),
+                    directional_depth_texture_array_index,
+                );
                 directional_depth_texture_array_index += 1;
 
                 let mut frustum = *frustum;
@@ -2140,6 +2164,7 @@ pub fn prepare_lights(
                 commands.entity(view_light_entity).insert((
                     ShadowView {
                         depth_attachment,
+                        layer,
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
@@ -2248,7 +2273,7 @@ pub fn prepare_lights(
 
     // Mark the existing shadow maps as unused this frame so that the first
     // drawcall to them will clear them.
-    for (existing_shadow_view, _) in &existing_shadow_views {
+    for existing_shadow_view in &existing_shadow_views {
         existing_shadow_view
             .depth_attachment
             .prepare_for_new_frame();
@@ -2312,7 +2337,7 @@ fn create_point_shadow_maps(
         .zip(light_view_entities.iter().copied())
         .enumerate()
     {
-        let lease = LocalShadowAllocation::point(
+        let lease = ShadowMapLayer::point(
             point_light_depth_texture.texture.id(),
             light_index,
             face_index,
@@ -2353,9 +2378,9 @@ fn create_point_shadow_maps(
             RetainedViewEntity::new(*light_main_entity, None, face_index as u32);
 
         commands.entity(view_light_entity).insert((
-            lease,
             ShadowView {
                 depth_attachment,
+                layer: lease,
                 pass_name: format!(
                     "shadow_point_light_{}_{}",
                     light_index,
@@ -2420,7 +2445,7 @@ fn create_spot_shadow_map(
                 [point_light_count..point_light_count + spot_light_shadow_maps_count] are spot lights").1;
     let spot_projection = spot_light_clip_from_view(angle, light.shadow_map_near_z);
 
-    let lease = LocalShadowAllocation::spot(
+    let lease = ShadowMapLayer::spot(
         directional_light_depth_texture.texture.id(),
         num_directional_cascades_enabled,
         light_index,
@@ -2457,9 +2482,9 @@ fn create_spot_shadow_map(
 
     let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
     commands.entity(view_light_entity).insert((
-        lease,
         ShadowView {
             depth_attachment,
+            layer: lease,
             pass_name: format!("shadow_spot_light_{light_index}"),
         },
         ExtractedView {
@@ -3197,6 +3222,25 @@ fn view_shadow_pass<const IS_LATE: bool>(
         return;
     };
 
+    let scissor = world
+        .resource::<ShadowMapScissors>()
+        .0
+        .get(&view_light_entity)
+        .copied();
+    let retained = world.resource::<RetainedShadowMaps>();
+    // The late pass adds to the map that the early pass has just drawn.
+    if !IS_LATE
+        && !retained.admit(
+            view_light.layer,
+            extracted_light_view,
+            shadow_phase,
+            scissor,
+            world.resource::<PipelineCache>(),
+        )
+    {
+        return;
+    }
+
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
@@ -3211,7 +3255,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
+    if let Some(scissor) = scissor {
+        render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.z, scissor.w);
+    }
+
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+        retained.forget(view_light.layer);
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
 }
@@ -3322,17 +3371,17 @@ mod zero_output_tests {
     fn local_shadow_allocation_tracks_texture_replacement_and_layer_remapping() {
         let texture = TextureId::new();
         let replacement = TextureId::new();
-        let point = LocalShadowAllocation::point(texture, 2, 3);
+        let point = ShadowMapLayer::point(texture, 2, 3);
         assert_eq!(point.layer, 15);
-        assert!(point == LocalShadowAllocation::point(texture, 2, 3));
-        assert!(point != LocalShadowAllocation::point(texture, 1, 3));
-        assert!(point != LocalShadowAllocation::point(replacement, 2, 3));
-        let spot = LocalShadowAllocation::spot(texture, 4, 2);
+        assert!(point == ShadowMapLayer::point(texture, 2, 3));
+        assert!(point != ShadowMapLayer::point(texture, 1, 3));
+        assert!(point != ShadowMapLayer::point(replacement, 2, 3));
+        let spot = ShadowMapLayer::spot(texture, 4, 2);
         assert_eq!(spot.layer, 6);
-        assert!(spot == LocalShadowAllocation::spot(texture, 4, 2));
-        assert!(spot != LocalShadowAllocation::spot(texture, 3, 2));
-        assert!(spot != LocalShadowAllocation::spot(texture, 4, 1));
-        assert!(spot != LocalShadowAllocation::spot(replacement, 4, 2));
+        assert!(spot == ShadowMapLayer::spot(texture, 4, 2));
+        assert!(spot != ShadowMapLayer::spot(texture, 3, 2));
+        assert!(spot != ShadowMapLayer::spot(texture, 4, 1));
+        assert!(spot != ShadowMapLayer::spot(replacement, 4, 2));
     }
 
     use super::*;

@@ -93,6 +93,7 @@ use crate::{
             extract_morphs, no_automatic_morph_batching, write_morph_buffers, MorphIndices,
             MorphUniforms,
         },
+        shadow_retention::same_geometry,
         skin::no_automatic_skin_batching,
     },
     *,
@@ -1245,6 +1246,9 @@ pub struct RenderMeshInstancesCpu {
     prepared_inputs: Vec<Option<CpuMeshPreparationInputs>>,
     /// CPU motion flags are recomputed every render frame, even for retained rows.
     motion_flagged_entities: Vec<MainEntity>,
+    /// The instances that are new, or whose place or mesh differ from the
+    /// previous frame.
+    moved_entities: Vec<MainEntity>,
     extraction_initialized: bool,
 }
 
@@ -1321,10 +1325,12 @@ impl RenderMeshInstancesCpu {
         self.prepared.clear();
         self.prepared_inputs.clear();
         self.motion_flagged_entities.clear();
+        self.moved_entities.clear();
         self.extraction_initialized = false;
     }
 
     fn begin_frame(&mut self) {
+        self.moved_entities.clear();
         // Only touch rows whose transient flags were set last frame.
         for entity in self.motion_flagged_entities.drain(..) {
             if let Some(&index) = self.indices.get(&entity) {
@@ -1368,6 +1374,13 @@ impl RenderMeshInstancesCpu {
                 if old.flags != new.flags
                     || bytemuck::bytes_of(&old.world_from_local)
                         != bytemuck::bytes_of(&new.world_from_local)
+                    || self.instances[index].1.mesh_asset_id() != instance.mesh_asset_id()
+                {
+                    self.moved_entities.push(entity);
+                }
+                if old.flags != new.flags
+                    || bytemuck::bytes_of(&old.world_from_local)
+                        != bytemuck::bytes_of(&new.world_from_local)
                     || bytemuck::bytes_of(&old.previous_world_from_local)
                         != bytemuck::bytes_of(&new.previous_world_from_local)
                 {
@@ -1377,12 +1390,19 @@ impl RenderMeshInstancesCpu {
                 self.instances[index].1 = instance;
             }
             Entry::Vacant(entry) => {
+                self.moved_entities.push(entity);
                 entry.insert(self.instances.len());
                 self.instances.push((entity, instance));
                 self.prepared.push(None);
                 self.prepared_inputs.push(None);
             }
         }
+    }
+
+    /// The instances that are new, or whose place or mesh differ from the
+    /// previous frame.
+    pub(crate) fn moved_entities(&self) -> &[MainEntity] {
+        &self.moved_entities
     }
 
     fn prepared_instance(&self, entity: &MainEntity) -> Option<&PreparedCpuMeshInstance> {
@@ -2753,12 +2773,15 @@ pub fn collect_meshes_for_gpu_building(
     morph_indices: Res<MorphIndices>,
     frame_count: Res<FrameCount>,
     mut meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    mut moved: ResMut<MovedMeshInstances>,
 ) {
     let RenderMeshInstances::GpuBuilding(render_mesh_instances) =
         render_mesh_instances.into_inner()
     else {
         return;
     };
+
+    moved.0.clear();
 
     // We're going to rebuild `meshes_to_reextract_next_frame`.
     meshes_to_reextract_next_frame.clear();
@@ -2786,6 +2809,7 @@ pub fn collect_meshes_for_gpu_building(
     let (prepared_tx, prepared_rx) = mpsc::channel();
     let (reextract_tx, reextract_rx) = mpsc::channel();
     let (removed_tx, removed_rx) = mpsc::channel();
+    let (moved_tx, moved_rx) = mpsc::channel();
 
     {
         // Reference data shared between tasks
@@ -2857,6 +2881,7 @@ pub fn collect_meshes_for_gpu_building(
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
+                        let moved_tx = moved_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
@@ -2923,9 +2948,12 @@ pub fn collect_meshes_for_gpu_building(
                                 let current_uniform_index =
                                     render_mesh_instance.gpu_specific.current_uniform_index();
 
-                                let previous_world_from_local = current_input_buffer
-                                    .get_unchecked(current_uniform_index)
-                                    .world_from_local;
+                                let previous =
+                                    current_input_buffer.get_unchecked(current_uniform_index);
+                                if !same_geometry(&previous, &prepared.mesh_input_uniform) {
+                                    moved_tx.send(entity).ok();
+                                }
+                                let previous_world_from_local = previous.world_from_local;
                                 let previous_input_index =
                                     previous_input_buffer.push(PreviousMeshInputUniform {
                                         world_from_local: previous_world_from_local,
@@ -2953,11 +2981,20 @@ pub fn collect_meshes_for_gpu_building(
             drop(prepared_tx);
             drop(reextract_tx);
             drop(removed_tx);
+            drop(moved_tx);
         });
     }
 
     while let Ok(batch) = prepared_rx.recv() {
         let (entity, prepared, mesh_culling_builder) = batch;
+        if render_mesh_instances.get(&entity).is_none_or(|instance| {
+            !same_geometry(
+                &current_input_buffer.get_unchecked(instance.gpu_specific.current_uniform_index()),
+                &prepared.mesh_input_uniform,
+            )
+        }) {
+            moved.0.insert(entity);
+        }
         let instance_data_index = prepared.update(
             entity,
             &mut *render_mesh_instances,
@@ -2983,6 +3020,9 @@ pub fn collect_meshes_for_gpu_building(
             ),
         };
         render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
+    }
+    while let Ok(entity) = moved_rx.recv() {
+        moved.0.insert(entity);
     }
     while let Ok(batch) = removed_rx.recv() {
         let entity = batch;
@@ -5548,8 +5588,10 @@ mod tests {
         assert!(b_prepared.sorted_batch().unwrap().1.is_none());
         let a_revision = a_prepared.revision;
         let b_revision = b_prepared.revision;
+        assert_eq!(instances.moved_entities(), [a, b]);
         instances.begin_frame();
         instances.insert(a, make_instance(false));
+        assert!(instances.moved_entities().is_empty());
         instances.prepare_uniforms(|_| allocation, |_| facts);
         assert_eq!(
             instances.prepared_instance(&a).unwrap().revision,
@@ -5560,9 +5602,19 @@ mod tests {
             b_revision
         );
 
-        let mut moved = make_instance(false);
-        moved.transforms.previous_world_from_local.translation = Vec3::Y;
-        instances.insert(a, moved);
+        let make_rested = || {
+            let mut rested = make_instance(false);
+            rested.transforms.previous_world_from_local.translation = Vec3::Y;
+            rested
+        };
+        instances.insert(a, make_rested());
+        // The instance came to rest: only its previous place is another one.
+        assert!(instances.moved_entities().is_empty());
+        let mut away = make_instance(false);
+        away.transforms.world_from_local.translation = Vec3::Y;
+        instances.insert(a, away);
+        assert_eq!(instances.moved_entities(), [a]);
+        instances.insert(a, make_rested());
         assert!(instances.prepared_instance(&a).is_none());
         instances.prepare_uniforms(|_| allocation, |_| facts);
         let moved_revision = instances.prepared_instance(&a).unwrap().revision;

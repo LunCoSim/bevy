@@ -103,6 +103,11 @@ impl Default for RenderVisibilityRanges {
 }
 
 impl RenderVisibilityRanges {
+    /// The entities that have a [`VisibilityRange`] in this frame.
+    pub fn entities(&self) -> impl Iterator<Item = MainEntity> {
+        self.entities.keys().copied()
+    }
+
     /// Clears the per-frame entity table in preparation for a new frame.
     ///
     /// `range_to_index` and `buffer` are deliberately *not* cleared: the

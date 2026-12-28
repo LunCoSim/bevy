@@ -188,6 +188,19 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// Returns whether this material uses the shader of
+    /// [`Material::prepass_vertex_shader`].
+    ///
+    /// A material with such a shader is assumed to read its bind group in it. If
+    /// this returns false, then the prepass and the shadow maps draw the material
+    /// with Bevy's own vertex shader. The meshes of such an opaque material are
+    /// drawn together with those of others, and a shadow map is kept until one of
+    /// them moves.
+    #[inline]
+    fn uses_prepass_vertex_shader(&self) -> bool {
+        true
+    }
+
     /// Controls if the prepass is enabled for the Material.
     /// For more information about what a prepass is, see the [`bevy_core_pipeline::prepass`] docs.
     #[inline]
@@ -1768,7 +1781,10 @@ where
             AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
         };
 
-        let shaders = material_shaders.shaders.clone();
+        let mut shaders = material_shaders.shaders.clone();
+        if !material.uses_prepass_vertex_shader() {
+            shaders.retain(|(label, _)| *label != PrepassVertexShader.intern());
+        }
 
         let bindless = material_uses_bindless_resources::<M>(render_device);
         let bind_group_data = material.bind_group_data();
@@ -1843,18 +1859,18 @@ pub fn get_mesh_instance_world_from_local(
 }
 
 pub(crate) trait MaterialPropertiesExt {
+    /// Whether a pass that draws nothing but the depth of opaque meshes may read
+    /// the bind group of the material.
     fn prepass_reads_material(&self) -> bool;
 }
 
 impl MaterialPropertiesExt for MaterialProperties {
     fn prepass_reads_material(&self) -> bool {
-        // The default prepass shaders doesn't need material's bind group,
-        // but for user provided prepass shaders currently we don't have a way to known this
-        // because material's bind group is used for both prepass and the other passes.
-        //
-        // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
+        // Such a pass has no fragment stage, so a prepass fragment shader doesn't
+        // matter. Bevy's own vertex shader doesn't use the bind group. For another
+        // one there is no way to know, because the material has the same bind group
+        // in all passes.
         self.get_shader(PrepassVertexShader).is_some()
-            || self.get_shader(PrepassFragmentShader).is_some()
     }
 }
 

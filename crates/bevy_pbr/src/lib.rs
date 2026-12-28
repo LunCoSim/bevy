@@ -405,7 +405,11 @@ impl Plugin for PbrPlugin {
             )
             .init_gpu_resource::<LightMeta>()
             .init_gpu_resource::<ShadowTextureAllocations>()
-            .init_resource::<RenderShadowLodOrigin>();
+            .init_gpu_resource::<RetainedShadowMaps>()
+            .init_resource::<MovedMeshInstances>()
+            .init_resource::<ShadowMapScissors>()
+            .init_resource::<RenderShadowLodOrigin>()
+            .add_systems(Render, note_shadow_casters.in_set(RenderSystems::PhaseSort));
 
         render_app
             .world_mut()

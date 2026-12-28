@@ -597,7 +597,11 @@ fn light_air(
         });
     let span = diagnostics.pass_span(&mut pass, "air_light");
     pass.set_pipeline(compute);
-    pass.set_bind_group(0, &bind_group.0, &[view_offset.offset, lights_offset.offset]);
+    pass.set_bind_group(
+        0,
+        &bind_group.0,
+        &[view_offset.offset, lights_offset.offset],
+    );
     pass.dispatch_workgroups(
         VOLUME_SIZE.width.div_ceil(WORKGROUP_SIZE),
         VOLUME_SIZE.height.div_ceil(WORKGROUP_SIZE),

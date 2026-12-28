@@ -152,6 +152,22 @@ impl MorphUniforms {
 }
 
 impl MorphIndices {
+    /// The entities that have morph targets in this frame.
+    pub fn entities(&self) -> impl Iterator<Item = MainEntity> {
+        let (uniform, storage) = match *self {
+            MorphIndices::Uniform { ref current, .. } => (Some(current.keys()), None),
+            MorphIndices::Storage {
+                ref morph_weights_info,
+                ..
+            } => (None, Some(morph_weights_info.keys())),
+        };
+        uniform
+            .into_iter()
+            .flatten()
+            .chain(storage.into_iter().flatten())
+            .copied()
+    }
+
     /// Returns the index of the morph descriptor in the morph descriptor table
     /// for the given entity.
     ///

@@ -131,6 +131,11 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
 }
 
 impl SkinUniforms {
+    /// The entities that have a skin.
+    pub fn entities(&self) -> impl Iterator<Item = MainEntity> {
+        self.skin_uniform_info.keys().copied()
+    }
+
     /// Returns the current offset in joints of the skin in the buffer.
     pub fn skin_index(&self, skin: MainEntity) -> Option<u32> {
         self.skin_uniform_info

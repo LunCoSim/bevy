@@ -79,6 +79,7 @@ use core::{
     iter,
     marker::PhantomData,
     ops::{Range, RangeBounds},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use smallvec::SmallVec;
 
@@ -167,6 +168,17 @@ where
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
     gpu_preprocessing_mode: GpuPreprocessingMode,
+
+    /// Identifies the current set of items. See [`Self::contents_revision`].
+    contents_revision: u64,
+}
+
+/// The source of [`BinnedRenderPhase::contents_revision`]. All phases share it, so
+/// that a phase that replaces another one never repeats a revision.
+static NEXT_CONTENTS_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn next_contents_revision() -> u64 {
+    NEXT_CONTENTS_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// All entities that share a mesh and a material and can be batched as part of
@@ -1068,6 +1080,8 @@ where
         input_uniform_index: InputUniformIndex,
         mut phase_type: BinnedRenderPhaseType,
     ) {
+        self.contents_revision = next_contents_revision();
+
         // If the user has overridden indirect drawing for this view, we need to
         // force the phase type to be batchable instead.
         if self.gpu_preprocessing_mode == GpuPreprocessingMode::PreprocessingOnly
@@ -1416,6 +1430,40 @@ where
             && self.non_mesh_items.is_empty()
     }
 
+    /// A number that changes whenever an item is added or removed. No two phases
+    /// share a number.
+    ///
+    /// It says nothing about changes of the items themselves, such as a mesh
+    /// that moved.
+    pub fn contents_revision(&self) -> u64 {
+        self.contents_revision
+    }
+
+    /// Whether the phase has an item for the given entity.
+    pub fn contains(&self, main_entity: MainEntity) -> bool {
+        self.cached_entity_bin_keys.contains_key(&main_entity)
+    }
+
+    /// Whether the phase has a mesh in a bin with the given key.
+    pub fn contains_bin(&self, bin_key: &BPI::BinKey) -> bool {
+        self.multidrawable_meshes
+            .values()
+            .any(|batch_set| batch_set.bin_key_to_bin_index.contains_key(bin_key))
+            || self.batchable_meshes.keys().any(|(_, key)| key == bin_key)
+            || self
+                .unbatchable_meshes
+                .keys()
+                .any(|(_, key)| key == bin_key)
+    }
+
+    /// The batch set keys of all meshes in the phase, in the order of drawing.
+    pub fn batch_set_keys(&self) -> impl Iterator<Item = &BPI::BatchSetKey> {
+        self.multidrawable_meshes
+            .keys()
+            .chain(self.batchable_meshes.keys().map(|(key, _)| key))
+            .chain(self.unbatchable_meshes.keys().map(|(key, _)| key))
+    }
+
     pub fn prepare_for_new_frame(&mut self) {
         self.batch_sets.clear();
 
@@ -1431,6 +1479,7 @@ where
         let Some(cached_binned_entity) = self.cached_entity_bin_keys.remove(&main_entity) else {
             return;
         };
+        self.contents_revision = next_contents_revision();
 
         if let Some(ref cached_bin_key) = cached_binned_entity.cached_bin_key {
             remove_entity_from_bin(
@@ -1544,6 +1593,7 @@ where
             },
             cached_entity_bin_keys: MainEntityHashMap::default(),
             gpu_preprocessing_mode: gpu_preprocessing,
+            contents_revision: next_contents_revision(),
         }
     }
 }
