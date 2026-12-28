@@ -6,8 +6,11 @@
 //!
 //! For the rasterizer a compute pass fills a small volume along the view of the camera with the light
 //! in the air ([`ViewAirLight`]), and the fragment shaders of the main pass, opaque and see-through,
-//! read it (`haze.wesl`). No shadows are cast into this air. A view without air has no volume, no
-//! pass and no code for it in its shaders.
+//! read it (`haze.wesl`). The shadow map of the Sun gives the shadows in this air. A view without air
+//! has no volume, no pass and no code for it in its shaders.
+//!
+//! The light of a directional light with [`DimmedByAir`] passes through this air to each point that it
+//! shines on, in both renderers.
 //!
 //! The [`Atmosphere`](bevy_light::Atmosphere) of this crate computes its own sky from a scattering
 //! medium. This air has no sky of its own: the application brings one that it computed from the same
@@ -16,6 +19,7 @@
 use alloc::sync::Arc;
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
+use bevy_color::LinearRgba;
 use bevy_core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy_ecs::{
     component::Component,
@@ -43,7 +47,10 @@ use bevy_shader::{load_shader_library, Shader};
 use bevy_utils::default;
 use tracing::warn;
 
-use crate::check_views_need_specialization;
+use crate::{
+    check_views_need_specialization, per_view_shadow_pass, shared_shadow_pass, GpuLights,
+    LightMeta, ShadowSamplers, ViewLightsUniformOffset, ViewShadowBindings, LATE_SHADOW_PASS,
+};
 
 /// Columns, rows and layers of the volume of one camera: 1.2 MB.
 const VOLUME_SIZE: Extent3d = Extent3d {
@@ -60,8 +67,7 @@ const WORKGROUP_SIZE: u32 = 8;
 /// [`ExtractSchedule`](bevy_render::ExtractSchedule), and removes it for a scene without air. It dims
 /// the light between surfaces, media, local lights and the camera, and adds the light that the air
 /// scatters. The application also gives the environment map and the background a sky of the same air,
-/// and the directional light the illuminance below it: the background is taken as it is, and the
-/// light of a directional light is not dimmed.
+/// which are taken as they are, and marks the directional light of the Sun with [`DimmedByAir`].
 ///
 /// Lengths are in metres. Coefficients are per metre and channel at the datum. Gas and aerosol thin
 /// out with height exponentially, and ozone has the shape of a triangle.
@@ -163,6 +169,18 @@ impl SyncComponent<RenderApp, PlanetAirPlugin> for AirHaze {
     type Target = (Self, ViewAir, ViewAirLight, ViewAirLightBindGroup);
 }
 
+/// A directional light whose light passes through the [`PlanetAir`] on its way to each point. It shines
+/// from [`PlanetAir::to_sun`].
+///
+/// [`DirectionalLight::color`](bevy_light::DirectionalLight::color) is the colour that the air leaves
+/// at the camera, for what has one colour for the whole scene. Change it together with this component.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Component, Clone, PartialEq)]
+pub struct DimmedByAir {
+    /// The colour outside the air, for the same illuminance.
+    pub outside: LinearRgba,
+}
+
 /// A view that has its [`AirHaze`] in this frame: there is air, and the pipeline of the volume is
 /// ready. Until then the view is drawn without.
 #[derive(Component)]
@@ -235,7 +253,9 @@ pub struct AirBuffers {
     air: StorageBuffer<GpuAir>,
     /// One vector until a scene has air.
     tables: StorageBuffer<Vec<Vec4>>,
-    /// The tables in `tables`.
+    /// The table of transmittance, for the fragment shaders.
+    transmittance: Option<TextureView>,
+    /// The tables in `tables` and `transmittance`.
     written: Option<Arc<PlanetAirTables>>,
 }
 
@@ -249,6 +269,12 @@ impl AirBuffers {
     pub fn tables(&self) -> Option<&Buffer> {
         self.tables.buffer()
     }
+
+    /// The part of the light that passes from outside the air: `air_transmittance` of the bindings of
+    /// a view. There is none until a scene has air.
+    pub fn transmittance(&self) -> Option<&TextureView> {
+        self.transmittance.as_ref()
+    }
 }
 
 impl Default for AirBuffers {
@@ -261,6 +287,7 @@ impl Default for AirBuffers {
         Self {
             air,
             tables,
+            transmittance: None,
             written: None,
         }
     }
@@ -300,6 +327,9 @@ impl FromWorld for AirLightPipeline {
                             StorageTextureAccess::WriteOnly,
                         ),
                     ),
+                    (3, uniform_buffer::<GpuLights>(true)),
+                    (4, texture_2d_array(TextureSampleType::Depth)),
+                    (5, sampler(SamplerBindingType::Comparison)),
                     // Of `light.wesl`
                     (24, storage_buffer_read_only_sized(false, None)),
                 ),
@@ -371,6 +401,8 @@ impl Plugin for PlanetAirPlugin {
                 Core3d,
                 light_air
                     .after(Core3dSystems::Prepass)
+                    .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
+                    .after(shared_shadow_pass::<LATE_SHADOW_PASS>)
                     .before(Core3dSystems::MainPass),
             );
     }
@@ -439,6 +471,32 @@ fn write_air_buffers(
     });
     if let Some(tables) = new_tables {
         buffers.tables.set(tables.rows.clone());
+        let size = tables.transmittance_size;
+        let texels: Vec<half::f16> = tables.rows[..(size.x * size.y) as usize]
+            .iter()
+            .flat_map(|row| row.to_array())
+            .map(half::f16::from_f32)
+            .collect();
+        let texture = device.create_texture_with_data(
+            &queue,
+            &TextureDescriptor {
+                label: Some("air_transmittance"),
+                size: Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba16Float,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            TextureDataOrder::default(),
+            bytemuck::must_cast_slice(&texels),
+        );
+        buffers.transmittance = Some(texture.create_view(&TextureViewDescriptor::default()));
         buffers.written = Some(tables.clone());
     }
     if new_tables.is_some() || buffers.tables.buffer().is_none() {
@@ -471,22 +529,25 @@ fn prepare_air_light(
 }
 
 fn prepare_air_light_bind_groups(
-    views: Query<(Entity, &ViewAirLight), With<ViewAir>>,
+    views: Query<(Entity, &ViewAirLight, &ViewShadowBindings), With<ViewAir>>,
     pipeline: Res<AirLightPipeline>,
+    lights: Res<LightMeta>,
+    shadow_samplers: Res<ShadowSamplers>,
     buffers: Res<AirBuffers>,
     view_uniforms: Res<ViewUniforms>,
     pipeline_cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
-    let (Some(view_uniforms), Some(air), Some(tables)) = (
+    let (Some(view_uniforms), Some(lights), Some(air), Some(tables)) = (
         view_uniforms.uniforms.binding(),
+        lights.view_gpu_lights.binding(),
         buffers.air(),
         buffers.tables(),
     ) else {
         return;
     };
-    for (view, light) in &views {
+    for (view, light, shadows) in &views {
         let bind_group = device.create_bind_group(
             "air_light_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipeline.layout),
@@ -494,6 +555,9 @@ fn prepare_air_light_bind_groups(
                 (0, view_uniforms.clone()),
                 (1, air.as_entire_binding()),
                 (2, &light.texture.default_view),
+                (3, lights.clone()),
+                (4, &shadows.directional_light_depth_texture_view),
+                (5, &shadow_samplers.directional_light_comparison_sampler),
                 (24, tables.as_entire_binding()),
             )),
         );
@@ -504,12 +568,19 @@ fn prepare_air_light_bind_groups(
 }
 
 fn light_air(
-    view: ViewQuery<(&ViewAirLightBindGroup, &ViewUniformOffset), With<ViewAir>>,
+    view: ViewQuery<
+        (
+            &ViewAirLightBindGroup,
+            &ViewUniformOffset,
+            &ViewLightsUniformOffset,
+        ),
+        With<ViewAir>,
+    >,
     pipeline: Res<AirLightPipeline>,
     pipeline_cache: Res<PipelineCache>,
     mut context: RenderContext,
 ) {
-    let (bind_group, view_offset) = view.into_inner();
+    let (bind_group, view_offset, lights_offset) = view.into_inner();
     let Some(compute) = pipeline
         .id
         .and_then(|id| pipeline_cache.get_compute_pipeline(id))
@@ -526,7 +597,7 @@ fn light_air(
         });
     let span = diagnostics.pass_span(&mut pass, "air_light");
     pass.set_pipeline(compute);
-    pass.set_bind_group(0, &bind_group.0, &[view_offset.offset]);
+    pass.set_bind_group(0, &bind_group.0, &[view_offset.offset, lights_offset.offset]);
     pass.dispatch_workgroups(
         VOLUME_SIZE.width.div_ceil(WORKGROUP_SIZE),
         VOLUME_SIZE.height.div_ceil(WORKGROUP_SIZE),

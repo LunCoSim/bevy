@@ -179,6 +179,8 @@ pub struct GpuDirectionalLight {
     cos_theta_max: f32,
     luminance: Vec3,
     inverse_pdf: f32,
+    luminance_outside_air: Vec3,
+    dimmed_by_air: u32,
 }
 
 /// A point, spot or rectangle light. The fields are in the order of `LocalLight` in
@@ -293,6 +295,12 @@ impl GpuDirectionalLight {
             cos_theta_max,
             luminance,
             inverse_pdf: solid_angle,
+            luminance_outside_air: directional_light
+                .color_outside_air
+                .map_or(Vec3::ZERO, |color| {
+                    color.to_vec3() * directional_light.illuminance / solid_angle
+                }),
+            dimmed_by_air: directional_light.color_outside_air.is_some().into(),
         }
     }
 }

@@ -1,7 +1,9 @@
 import bevy_pbr::render::pbr_lighting::D_GGX;
 import bevy_pbr::render::utils::{rand_vec2f, rand_u, rand_range_u};
+import bevy_pbr::air::light::sunlight_at;
 import bevy_render::maths::{PI_2, orthonormalize};
-import package::scene::bindings::{trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, LIGHT_SOURCE_KIND_MEDIUM, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::bindings::{air, trace_ray_previous_frame, RAY_T_MIN, RAY_T_MAX, light_sources, directional_lights, environment_map, environment_map_sampler, environment_map_light, local_lights, LightSource, LocalLight, LIGHT_SOURCE_KIND_DIRECTIONAL, LIGHT_SOURCE_KIND_LOCAL_SPHERE, LIGHT_SOURCE_KIND_LOCAL_RECT, LIGHT_SOURCE_KIND_NONE, LIGHT_SOURCE_KIND_MEDIUM, media, resolve_triangle_data_full, ResolvedRayHitFull, MIRROR_ROUGHNESS_THRESHOLD, RAY_OFFSET_PER_UNIT, largest_coordinate};
+import package::scene::air::has_air;
 import package::scene::surfaces::{is_blocked, trace_to_surface};
 import package::scene::media::{media_transmittance, transmittance, medium_interval, medium_light_direction, medium_light_pdf, medium_light_radiance};
 
@@ -144,13 +146,17 @@ fn sample_random_light(ray_origin: vec3<f32>, origin_world_normal: vec3<f32>, rn
     let sample = generate_light_sample(light_id, light_source, light_count, rng);
     var light_contribution = calculate_resolved_light_contribution(sample.resolved_light_sample, ray_origin, origin_world_normal);
     let world_position = sample.resolved_light_sample.world_position;
+    if light_source.kind == LIGHT_SOURCE_KIND_DIRECTIONAL && directional_lights[light_source.id].dimmed_by_air != 0u && has_air() {
+        // Each point has the sunlight of its own height
+        light_contribution.radiance = directional_lights[light_source.id].luminance_outside_air * sunlight_at(air, ray_origin);
+    }
     light_contribution.radiance *= trace_visibility(ray_origin, world_position);
     if !any(light_contribution.radiance > vec3(0.0)) { return light_contribution; }
     if world_position.w == 1.0 {
         let light_distance = distance(world_position.xyz, ray_origin);
         light_contribution.radiance *= transmittance(ray_origin, light_contribution.wi, light_distance, rng);
     } else if media.count > 0u {
-        // The illuminance of a directional light is the one below the air
+        // `radiance` already is the one below the air
         light_contribution.radiance *= media_transmittance(ray_origin, light_contribution.wi, RAY_T_MAX, rng);
     }
     return light_contribution;

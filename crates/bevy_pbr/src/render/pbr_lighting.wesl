@@ -39,6 +39,8 @@ import package::{
     atmosphere::bruneton_functions::transmittance_lut_r_mu_to_uv,
 };
 import bevy_render::maths::{PI, orthonormalize, quat_rotate};
+@if(PLANET_AIR)
+import package::air::haze::sunlight_on;
 
 const LAYER_BASE: u32 = 0;
 const LAYER_CLEARCOAT: u32 = 1;
@@ -922,7 +924,16 @@ fn directional_light(
         }
     }
 
+@if(!PLANET_AIR)
 color *= (*light).color.rgb * texture_sample;
+@if(PLANET_AIR) {
+    var light_color = (*light).color.rgb;
+    // Each point has the sunlight of its own height
+    if (*light).color_outside_air.a > 0.0 {
+        light_color = (*light).color_outside_air.rgb * sunlight_on((*input).P);
+    }
+    color *= light_color * texture_sample;
+}
 
 @if(ATMOSPHERE) {
     let P = (*input).P;

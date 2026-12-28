@@ -5,6 +5,7 @@ import package::{
         utils,
         mesh_view_bindings as view_bindings,
     },
+    air::haze::without_air,
     prepass::utils as prepass_utils,
 };
 
@@ -58,6 +59,9 @@ fn specular_transmissive_light(world_position: vec4<f32>, frag_coord: vec3<f32>,
     } else {
         background_color = fetch_transmissive_background(offset_position, frag_coord, view_z, transmission_roughness);
     }
+
+    // The picture behind the surface has the air up to the camera, and the surface gets it too
+    background_color = vec4(without_air(background_color.rgb, world_position.xyz), background_color.a);
 
     // Compensate for exposure, since the background color is coming from an already exposure-adjusted texture
     background_color = vec4(background_color.rgb / view_bindings::view.exposure, background_color.a);

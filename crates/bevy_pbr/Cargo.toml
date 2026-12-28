@@ -84,6 +84,7 @@ metis = { version = "0.2.2", optional = true }
 itertools = { version = "0.14", optional = true }
 bitvec = { version = "1", optional = true }
 # direct dependency required for derive macro
+half = "2.4.1"
 bytemuck = { version = "1", features = ["derive", "must_cast"] }
 smallvec = { version = "1", default-features = false }
 nonmax = "0.5"

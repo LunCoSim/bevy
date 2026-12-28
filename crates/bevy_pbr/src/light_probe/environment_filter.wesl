@@ -145,6 +145,7 @@ fn generate_radiance_map(@builtin(global_invocation_id) global_id: vec3u) {
 @workgroup_size(8, 8, 1)
 fn generate_irradiance_map(@builtin(global_invocation_id) global_id: vec3u) {
     let size = textureDimensions(output_texture).xy;
+    let source_width = f32(textureDimensions(input_texture, 0).x);
     let invSize = 1.0 / vec2f(size);
 
     let coords = vec2u(global_id.xy);
@@ -169,8 +170,11 @@ fn generate_irradiance_map(@builtin(global_invocation_id) global_id: vec3u) {
         // Sample a direction from the upper hemisphere around the normal
         var sample_dir = sample_cosine_hemisphere(normal, &rng);
 
-        // Sample environment with level 0 (no mip)
-        var sample_color = sample_environment(sample_dir, 0.0).rgb;
+        // A sample stands for the texels around it, which are in a small mip: a bright spot is not
+        // missed, and the samples of a texel are near each other in memory
+        let pdf = max(dot(normal, sample_dir), 1.0e-3) / PI;
+        let lod = max(calculate_environment_map_lod(pdf, source_width, f32(constants.sample_count)), 0.0);
+        var sample_color = sample_environment(sample_dir, lod).rgb;
 
         // Accumulate the contribution
         irradiance += sample_color;

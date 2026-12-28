@@ -32,6 +32,9 @@ struct DirectionalCascade {
 struct DirectionalLight {
     cascades: array<DirectionalCascade, constants::MAX_CASCADES_PER_LIGHT>,
     color: vec4<f32>,
+    /// Of a light that the air of the planet dims: `DimmedByAir` in `air/mod.rs`. The alpha is 1 then
+    /// and 0 for another light. `color` is the colour below the air at the camera
+    color_outside_air: vec4<f32>,
     direction_to_light: vec3<f32>,
     /// 'flags' is a bit field indicating various options. u32 is 32 bits so we have up to 32 options.
     flags: u32,

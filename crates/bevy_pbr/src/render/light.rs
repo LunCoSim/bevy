@@ -1,3 +1,4 @@
+use crate::air::DimmedByAir;
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -111,6 +112,8 @@ pub struct ExtractedRectLight {
 #[require(DirectionalLightViewEntities)]
 pub struct ExtractedDirectionalLight {
     pub color: LinearRgba,
+    /// Of a light with [`DimmedByAir`].
+    pub color_outside_air: Option<LinearRgba>,
     pub illuminance: f32,
     pub transform: GlobalTransform,
     pub shadow_maps_enabled: bool,
@@ -158,6 +161,8 @@ pub struct GpuDirectionalCascade {
 pub struct GpuDirectionalLight {
     cascades: [GpuDirectionalCascade; MAX_CASCADES_PER_LIGHT],
     color: Vec4,
+    /// The alpha is 1 for a light with [`DimmedByAir`] and 0 for another one.
+    color_outside_air: Vec4,
     dir_to_light: Vec3,
     flags: u32,
     soft_shadow_size: f32,
@@ -404,6 +409,7 @@ pub fn extract_lights(
                 Option<&VolumetricLight>,
                 Has<OcclusionCulling>,
                 Option<&SunDisk>,
+                Option<&DimmedByAir>,
             ),
             (
                 Without<SpotLight>,
@@ -420,6 +426,7 @@ pub fn extract_lights(
                     Changed<VolumetricLight>,
                     Changed<OcclusionCulling>,
                     Changed<SunDisk>,
+                    Changed<DimmedByAir>,
                 )>,
             ),
         >,
@@ -784,6 +791,7 @@ pub fn extract_lights(
         volumetric_light,
         occlusion_culling,
         sun_disk,
+        dimmed_by_air,
     ) in &directional_lights
     {
         if !view_visibility.get() {
@@ -895,6 +903,7 @@ pub fn extract_lights(
 
         let extracted_directional_light = ExtractedDirectionalLight {
             color: directional_light.color.into(),
+            color_outside_air: dimmed_by_air.map(|light| light.outside),
             illuminance: directional_light.illuminance,
             transform: *transform,
             volumetric: volumetric_light.is_some(),
@@ -1945,6 +1954,9 @@ pub fn prepare_lights(
                 // premultiply color by illuminance
                 // we don't use the alpha at all, so no reason to multiply only [0..3]
                 color: Vec4::from_slice(&light.color.to_f32_array()) * light.illuminance,
+                color_outside_air: light.color_outside_air.map_or(Vec4::ZERO, |color| {
+                    (color.to_vec3() * light.illuminance).extend(1.0)
+                }),
                 // direction is negated to be ready for N.L
                 dir_to_light: light.transform.back().into(),
                 flags: flags.bits(),

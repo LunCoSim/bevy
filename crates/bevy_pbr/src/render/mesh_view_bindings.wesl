@@ -117,6 +117,7 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @group(0) @binding(39) var<uniform> planet_air: Air;
 @group(0) @binding(40) var air_light: texture_3d<f32>;
 @group(0) @binding(41) var air_light_sampler: sampler;
+@group(0) @binding(42) var air_transmittance: texture_2d<f32>;
 }
 
 @if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY) {

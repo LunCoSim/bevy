@@ -506,6 +506,10 @@ fn layout_entries(
                 texture_3d(TextureSampleType::Float { filterable: true }),
             ),
             (41, sampler(SamplerBindingType::Filtering)),
+            (
+                42,
+                texture_2d(TextureSampleType::Float { filterable: true }),
+            ),
         ));
     }
 
@@ -934,7 +938,9 @@ pub fn prepare_mesh_view_bind_groups(
             }
 
             if let Some(air_light) = air_light
-                && let Some(air) = air_buffers.as_ref().and_then(|buffers| buffers.air())
+                && let Some(buffers) = air_buffers.as_ref()
+                && let Some(air) = buffers.air()
+                && let Some(transmittance) = buffers.transmittance()
                 && let Some(pipeline) = air_light_pipeline.as_ref()
             {
                 layout_key |= MeshPipelineViewLayoutKey::PLANET_AIR;
@@ -942,6 +948,7 @@ pub fn prepare_mesh_view_bind_groups(
                     (39, air.as_entire_binding()),
                     (40, &air_light.texture.default_view),
                     (41, &pipeline.sampler),
+                    (42, transmittance),
                 ));
             }
 

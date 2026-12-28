@@ -1,5 +1,5 @@
 import bevy_render::maths::PI;
-import package::air::path::{Air, air_column, air_height, air_optical_depth, mean_exponential, vertical_cosine};
+import package::air::path::{Air, SunRay, air_column, air_height, air_optical_depth, mean_exponential, sun_ray, sun_ray_to, vertical_cosine};
 
 // The light that the air of a planet scatters toward the origin of a ray.
 
@@ -62,26 +62,17 @@ fn aerosol_phase_function(air: Air, cos_theta: f32) -> f32 {
 /// The part of the Sun's light that reaches a height: what the air lets through, times the part of
 /// the disc above the horizon.
 fn sunlight_through_air(air: Air, height: f32, sun_cosine: f32) -> vec3<f32> {
-    let radius = air.ground_radius + height;
-    let horizon = -sqrt(height * (2.0 * air.ground_radius + height)) / radius;
-    let reach = max(air.sun_angular_radius * air.ground_radius / radius, 1.0e-6);
-    let above = smoothstep(-1.0, 1.0, (sun_cosine - horizon) / reach);
-    if above == 0.0 { return vec3(0.0); }
-    return above * transmittance_to_top(air, height, max(sun_cosine, horizon));
+    return sunlight_of(air, sun_ray(air, height, sun_cosine));
 }
 
-fn transmittance_to_top(air: Air, height: f32, cosine: f32) -> vec3<f32> {
-    // Differences of squared radii are products, which keep the precision of the height
-    let ground = air.ground_radius;
-    let to_horizon_of_top = sqrt(air.top_height * (2.0 * ground + air.top_height));
-    let to_horizon = sqrt(height * (2.0 * ground + height));
-    let along = (ground + height) * cosine;
-    let below_top = (air.top_height - height) * (2.0 * ground + height + air.top_height);
-    let half_chord = sqrt(below_top + along * along);
-    let distance = select(half_chord - along, below_top / max(half_chord + along, 1.0e-6), along > 0.0);
-    let nearest = air.top_height - height;
-    let at = vec2((distance - nearest) / (to_horizon + to_horizon_of_top - nearest), to_horizon / to_horizon_of_top);
-    return read_air_table(0u, air.transmittance_size, at);
+/// The same for any point of the world.
+fn sunlight_at(air: Air, position: vec3<f32>) -> vec3<f32> {
+    return sunlight_of(air, sun_ray_to(air, position));
+}
+
+fn sunlight_of(air: Air, ray: SunRay) -> vec3<f32> {
+    if ray.above == 0.0 { return vec3(0.0); }
+    return ray.above * read_air_table(0u, air.transmittance_size, ray.place);
 }
 
 /// The light that has been scattered before, as an even luminance per unit of solar illuminance.

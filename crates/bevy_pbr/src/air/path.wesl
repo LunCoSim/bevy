@@ -79,6 +79,51 @@ fn air_span(air: Air, origin: vec3<f32>, direction: vec3<f32>, distance: f32) ->
     return AirSpan(start, end, clamp(-along, start, end));
 }
 
+/// The way of the Sun's light to a point: the part of the disc above the horizon, and the place in the
+/// table of transmittance, from 0 to 1 along its columns and rows.
+struct SunRay {
+    above: f32,
+    place: vec2<f32>,
+}
+
+/// For a point inside the air.
+fn sun_ray(air: Air, height: f32, sun_cosine: f32) -> SunRay {
+    let radius = air.ground_radius + height;
+    let horizon = -sqrt(height * (2.0 * air.ground_radius + height)) / radius;
+    let reach = max(air.sun_angular_radius * air.ground_radius / radius, 1.0e-6);
+    let above = smoothstep(-1.0, 1.0, (sun_cosine - horizon) / reach);
+    return SunRay(above, transmittance_place(air, height, max(sun_cosine, horizon)));
+}
+
+/// For any point, also above the air and below the datum.
+fn sun_ray_to(air: Air, position: vec3<f32>) -> SunRay {
+    let height = air_height(air, position);
+    let cosine = vertical_cosine(air, position, height, air.to_sun);
+    if height <= air.top_height { return sun_ray(air, max(height, 0.0), cosine); }
+    // Above the air the light meets it only on a way that comes from below
+    let ground = air.ground_radius;
+    let ratio = (ground + height) / (ground + air.top_height);
+    let entry = 1.0 - ratio * ratio * (1.0 - cosine) * (1.0 + cosine);
+    if cosine >= 0.0 || entry <= 0.0 { return SunRay(1.0, vec2(0.0, 1.0)); }
+    // It leaves the air as steeply as it came in, and its shadow is that of the ground
+    return SunRay(sun_ray(air, height, cosine).above, transmittance_place(air, air.top_height, -sqrt(entry)));
+}
+
+/// The place of a height and a zenith angle in the table of transmittance, whose heights are from 0
+/// to `air.top_height`.
+fn transmittance_place(air: Air, height: f32, cosine: f32) -> vec2<f32> {
+    // Differences of squared radii are products, which keep the precision of the height
+    let ground = air.ground_radius;
+    let to_horizon_of_top = sqrt(air.top_height * (2.0 * ground + air.top_height));
+    let to_horizon = sqrt(height * (2.0 * ground + height));
+    let along = (ground + height) * cosine;
+    let below_top = (air.top_height - height) * (2.0 * ground + height + air.top_height);
+    let half_chord = sqrt(max(below_top + along * along, 0.0));
+    let distance = select(half_chord - along, below_top / max(half_chord + along, 1.0e-6), along > 0.0);
+    let nearest = air.top_height - height;
+    return vec2((distance - nearest) / (to_horizon + to_horizon_of_top - nearest), to_horizon / to_horizon_of_top);
+}
+
 /// The mean of exp(-s) for s from 0 to x.
 fn mean_exponential(x: vec3<f32>) -> vec3<f32> {
     let series = 1.0 - x * (0.5 - x / 6.0);

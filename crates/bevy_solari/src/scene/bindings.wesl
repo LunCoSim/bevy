@@ -126,6 +126,11 @@ struct DirectionalLight {
     cos_theta_max: f32,
     luminance: vec3<f32>,
     inverse_pdf: f32,
+    /// Outside the air of the planet, for a light with `DimmedByAir`. `luminance` is the one at the
+    /// camera
+    luminance_outside_air: vec3<f32>,
+    /// 1 for a light with `DimmedByAir`
+    dimmed_by_air: u32,
 }
 
 /// A point, spot or rectangle light: `GpuLocalLight` in `binder/lights.rs`.
