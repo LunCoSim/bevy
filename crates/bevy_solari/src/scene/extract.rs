@@ -16,7 +16,7 @@ use bevy_ecs::{
 };
 use bevy_image::Image;
 use bevy_light::{
-    EnvironmentMapLight, GeneratedEnvironmentMapLight, PointLight, RectLight, SpotLight,
+    EnvironmentMapLight, GeneratedEnvironmentMapLight, PointLight, RectLight, Skybox, SpotLight,
 };
 use bevy_math::{Quat, UVec4};
 use bevy_pbr::{MeshMaterial3d, PreviousGlobalTransform, StandardMaterial};
@@ -325,24 +325,28 @@ pub struct ExtractedEnvironmentMapLight {
 }
 
 /// Finds the environment map light to use for the raytraced scene, if any.
+///
+/// Rays that leave the scene see the picture of the camera's [`Skybox`], if it has one: the filtered
+/// maps of the light may have fewer texels. The light says how bright it is.
 pub fn extract_raytracing_environment_map_light(
     cameras: Extract<
         Query<(
             &Camera,
             Option<&GeneratedEnvironmentMapLight>,
             Option<&EnvironmentMapLight>,
+            Option<&Skybox>,
         )>,
     >,
     mut environment_map_light: ResMut<ExtractedEnvironmentMapLight>,
 ) {
     let mut extracted_env_map_light = ExtractedEnvironmentMapLight::default();
 
-    for (camera, generated, pregenerated) in &cameras {
+    for (camera, generated, pregenerated, skybox) in &cameras {
         if !camera.is_active {
             continue;
         }
 
-        let env_map_light = match (generated, pregenerated) {
+        let mut env_map_light = match (generated, pregenerated) {
             (Some(generated), _) => ExtractedEnvironmentMapLight {
                 cubemap: Some(generated.environment_map.clone()),
                 intensity: generated.intensity,
@@ -355,6 +359,15 @@ pub fn extract_raytracing_environment_map_light(
             },
             (None, None) => continue,
         };
+        if let Some(Skybox {
+            image: Some(image),
+            rotation,
+            ..
+        }) = skybox
+        {
+            env_map_light.cubemap = Some(image.clone());
+            env_map_light.rotation = *rotation;
+        }
 
         if extracted_env_map_light.cubemap.is_none() {
             extracted_env_map_light = env_map_light;
