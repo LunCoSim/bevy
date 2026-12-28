@@ -370,8 +370,7 @@ pub(crate) fn assign_objects_to_clusters(
         };
         let first_slice_depth = first_slice_depth * view_from_world_scale.z;
 
-        // NOTE: Ensure the far_z is at least as far as the first_depth_slice to avoid clustering problems.
-        let far_z = far_z.max(first_slice_depth);
+        let far_z = far_z_beyond_first_slice(far_z, first_slice_depth);
         let cluster_factors = calculate_cluster_factors(
             first_slice_depth,
             far_z,
@@ -420,10 +419,11 @@ pub(crate) fn assign_objects_to_clusters(
             (clusters.dimensions.x * clusters.dimensions.y * clusters.dimensions.z) as usize;
         clusters.reset_for_new_frame(cluster_count, &global_cluster_settings);
 
-        let (mut total_cluster_index_count, mut farthest_z) = (0, 0.0f32);
         let view_from_world_row_2 = view_from_world.row(2);
 
         if matches!(clusters.clusterable_objects, ClusterableObjects::Cpu(..)) {
+            let (mut total_cluster_index_count, mut farthest_z) = (0, 0.0f32);
+
             // initialize empty cluster bounding spheres
             cluster_aabb_spheres.clear();
             cluster_aabb_spheres.extend(core::iter::repeat_n(None, cluster_count));
@@ -804,13 +804,26 @@ pub(crate) fn assign_objects_to_clusters(
                     }
                 }
             }
-        }
 
-        // Save statistics for this frame so that the `dynamic_resizing` and
-        // `ClusterFarZMode::MaxClusterableObjectRange` features can use them as
-        // heuristics on the next frame.
-        clusters.last_frame_total_cluster_index_count = Some(total_cluster_index_count);
-        clusters.last_frame_farthest_z = Some(farthest_z);
+            // Save statistics for this frame so that the `dynamic_resizing` and
+            // `ClusterFarZMode::MaxClusterableObjectRange` features can use them as
+            // heuristics on the next frame. When the GPU clusters, its read-back
+            // supplies them, and only for a frame that the view rendered: until
+            // the next one arrives, the last values stay valid.
+            clusters.last_frame_total_cluster_index_count = Some(total_cluster_index_count);
+            clusters.last_frame_farthest_z = Some(farthest_z);
+        }
+    }
+}
+
+/// The far depth of the cluster grid: `far_z`, or a depth beyond the first
+/// slice when no clusterable object reaches past it. Equal depths would make
+/// [`calculate_cluster_factors`] divide by zero.
+fn far_z_beyond_first_slice(far_z: f32, first_slice_depth: f32) -> f32 {
+    if far_z > first_slice_depth {
+        far_z
+    } else {
+        first_slice_depth + first_slice_depth.abs().max(1.0)
     }
 }
 
@@ -1236,5 +1249,86 @@ mod zero_output_tests {
                 assert!(world.get::<ViewVisibility>(entity).unwrap().get());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grid_depth_tests {
+    use super::*;
+    use crate::cluster::GlobalClusterGpuSettings;
+    use bevy_camera::Viewport;
+    use bevy_ecs::{schedule::Schedule, world::World};
+
+    /// The statistics of the last frame, after a frame without any clusterable
+    /// object in it.
+    fn statistics_after_an_empty_frame(gpu: bool) -> (Option<usize>, Option<f32>) {
+        let mut world = World::new();
+        world.insert_resource(GlobalClusterSettings {
+            supports_storage_buffers: true,
+            clustered_decals_are_usable: false,
+            gpu_clustering: gpu.then_some(GlobalClusterGpuSettings {
+                initial_z_slice_list_capacity: 1024,
+                initial_index_list_capacity: 1024,
+            }),
+            max_uniform_buffer_clusterable_objects: 256,
+            view_cluster_bindings_max_indices: 16384,
+        });
+        let mut camera = Camera {
+            viewport: Some(Viewport {
+                physical_size: UVec2::splat(64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        camera.computed.clip_from_view =
+            bevy_math::proj::perspective_infinite_reverse(1.0, 1.0, 0.1);
+        let view = world
+            .spawn((
+                camera,
+                GlobalTransform::default(),
+                Frustum::default(),
+                Clusters {
+                    last_frame_total_cluster_index_count: Some(7),
+                    last_frame_farthest_z: Some(63.0),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(assign_objects_to_clusters);
+        schedule.run(&mut world);
+        let clusters = world.get::<Clusters>(view).unwrap();
+        (
+            clusters.last_frame_total_cluster_index_count,
+            clusters.last_frame_farthest_z,
+        )
+    }
+
+    #[test]
+    fn the_cpu_replaces_the_statistics_only_when_it_clusters() {
+        assert_eq!(
+            statistics_after_an_empty_frame(true),
+            (Some(7), Some(63.0)),
+            "the GPU's read-back stays valid over a frame that draws nothing"
+        );
+        assert_eq!(statistics_after_an_empty_frame(false), (Some(0), Some(0.0)));
+    }
+
+    #[test]
+    fn a_grid_that_no_object_reaches_past_has_finite_factors() {
+        for is_orthographic in [false, true] {
+            for z_slices in [1.0, 24.0] {
+                for far_z in [0.0, 5.0, f32::NAN] {
+                    let far_z = far_z_beyond_first_slice(far_z, 5.0);
+                    assert!(far_z > 5.0);
+                    let factors = calculate_cluster_factors(5.0, far_z, z_slices, is_orthographic);
+                    assert!(
+                        factors.is_finite(),
+                        "far {far_z}, {z_slices} slices, orthographic {is_orthographic}: {factors}"
+                    );
+                }
+            }
+        }
+        assert_eq!(far_z_beyond_first_slice(63.0, 5.0), 63.0);
     }
 }
