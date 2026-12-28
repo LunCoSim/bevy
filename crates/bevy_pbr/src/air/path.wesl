@@ -112,13 +112,46 @@ fn air_optical_depth(air: Air, column: vec3<f32>) -> vec3<f32> {
     return column.x * air.gas_scattering + column.y * air.aerosol_extinction + column.z * air.ozone_absorption;
 }
 
+/// The air on a ray up to a distance.
+struct AirWay {
+    /// Metres inside the air
+    length: f32,
+    optical_depth: vec3<f32>,
+}
+
+// Up to these limits, in metres, the short form of `air_way` is as good as the long one.
+const SHORT_WAY: f32 = 50000.0;
+const SHORT_RISE: f32 = 2000.0;
+
+/// The optical depth is good for a transmittance within 0.0005 of the exact one, from the ground to
+/// orbit. It takes no steps.
+fn air_way(air: Air, origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> AirWay {
+    // Most of what a camera on the ground sees is near enough that the density changes little on the
+    // way. Then the mean of exp(-height / scale) is that of its middle, with a series for the rise.
+    let middle = origin + 0.5 * distance * direction;
+    let height = air_height(air, middle);
+    let rise = distance * vertical_cosine(air, middle, height, direction);
+    let highest = height + 0.5 * abs(rise);
+    if distance < SHORT_WAY && abs(rise) < SHORT_RISE && highest < min(air.top_height, air.ozone_center - air.ozone_half_width) {
+        let scales = vec2(air.gas_scale_height, air.aerosol_scale_height);
+        // The ends of a straight ray are higher than its middle, by the bend of the ground
+        let mean_height = height + distance * distance / (24.0 * air.ground_radius);
+        let steep = rise * rise / (scales * scales);
+        let column = distance * exp(-max(mean_height, 0.0) / scales) * (1.0 + steep / 24.0 * (1.0 + steep / 80.0 * (1.0 + steep / 168.0)));
+        return AirWay(distance, column.x * air.gas_scattering + column.y * air.aerosol_extinction);
+    }
+    let span = air_span(air, origin, direction, distance);
+    if !(span.end > span.start) { return AirWay(0.0, vec3(0.0)); }
+    return AirWay(span.end - span.start, air_depth_over(air, origin, direction, span));
+}
+
 /// The integral of exp(-t^2 - 2 u t) over t from 0 on, for u from 0 on. Within 0.006 %.
 fn exponential_tail(u: vec2<f32>) -> vec2<f32> {
     let q = (1.2732395 + u * (1.5823463 + 0.7248143 * u)) / (1.0 + u * (0.7612535 + 0.3624071 * u));
     return 1.0 / (u + sqrt(u * u + q));
 }
 
-/// The optical depth of the air over a part of a ray, without steps.
+/// The optical depth of the air over a part of a ray.
 ///
 /// Around its densest point the height of a straight ray over a sphere is a parabola of the distance
 /// from there. It departs from it only where the ray has left the dense air, so the integral of an

@@ -1,5 +1,5 @@
 import bevy_pbr::air::light::{air_phases, air_step};
-import bevy_pbr::air::path::{AirSpan, air_depth_over, air_height, air_span};
+import bevy_pbr::air::path::{AirSpan, air_height, air_span, air_way};
 import bevy_pbr::render::utils::rand_f;
 import package::scene::bindings::air;
 
@@ -28,9 +28,7 @@ fn has_air() -> bool {
 
 /// The part of the light that the air lets through over `distance` metres from `origin`.
 fn air_transmittance(origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> vec3<f32> {
-    let span = air_span(air, origin, direction, distance);
-    if !(span.end > span.start) { return vec3(1.0); }
-    return exp(-air_depth_over(air, origin, direction, span));
+    return exp(-air_way(air, origin, direction, distance).optical_depth);
 }
 
 /// The end of step `i` of the `2 * steps`. Steps to a side without a length end where they start.
