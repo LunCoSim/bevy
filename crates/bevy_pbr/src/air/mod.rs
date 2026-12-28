@@ -305,7 +305,7 @@ pub struct AirLightPipeline {
 
 impl FromWorld for AirLightPipeline {
     fn from_world(world: &mut World) -> Self {
-        let sampler = world
+        let volume_sampler = world
             .resource::<RenderDevice>()
             .create_sampler(&SamplerDescriptor {
                 label: Some("air_light_sampler"),
@@ -336,7 +336,7 @@ impl FromWorld for AirLightPipeline {
             ),
         );
         Self {
-            sampler,
+            sampler: volume_sampler,
             layout,
             shader: load_embedded_asset!(world, "light_volume.wesl"),
             id: None,
