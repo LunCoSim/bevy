@@ -1275,7 +1275,7 @@ mod grid_depth_tests {
         });
         let mut camera = Camera {
             viewport: Some(Viewport {
-                physical_size: UVec2::splat(64),
+                physical_size: bevy_math::UVec2::splat(64),
                 ..Default::default()
             }),
             ..Default::default()
