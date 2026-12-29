@@ -23,6 +23,26 @@ crate::cfg::std! {
     }
 }
 
+/// Spawns a future onto the executor of this browser thread, which one future
+/// of the thread's event loop drives. A waker may be used and dropped on any
+/// thread: it belongs to the executor and holds nothing of JavaScript.
+///
+/// `web_task` keeps a JavaScript closure in every task there. A task that ends
+/// while another thread holds its waker drops the closure on that thread, and
+/// leaves a waiter on memory that the next task may use.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn spawn_on_this_thread<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
+    thread_local! {
+        static DRIVEN_EXECUTOR: &'static Executor<'static> = {
+            let executor: &'static Executor<'static> =
+                alloc::boxed::Box::leak(alloc::boxed::Box::new(Executor::new()));
+            wasm_bindgen_futures::spawn_local(executor.run(core::future::pending()));
+            executor
+        };
+    }
+    DRIVEN_EXECUTOR.with(|executor| executor.spawn(future))
+}
+
 /// Used to create a [`TaskPool`].
 #[derive(Debug, Default, Clone)]
 pub struct TaskPoolBuilder {}
@@ -194,7 +214,14 @@ impl TaskPool {
     {
         crate::cfg::switch! {{
             crate::cfg::web => {
-                web_task::spawn_local(future)
+                #[cfg(target_feature = "atomics")]
+                {
+                    spawn_on_this_thread(future)
+                }
+                #[cfg(not(target_feature = "atomics"))]
+                {
+                    web_task::spawn_local(future)
+                }
             }
             crate::cfg::std => {
                 LOCAL_EXECUTOR.with(|executor| {
