@@ -28,7 +28,7 @@ use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::Parallel;
-use core::any::TypeId;
+use core::{any::TypeId, cell::OnceCell};
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -765,12 +765,20 @@ fn visit_directional_caster(
     if let (Some(aabb), Some(transform)) = (aabb, transform) {
         let mut visible = false;
         let affine = transform.affine();
+        let caster = OnceCell::new();
         for (index, frustum) in frusta.iter().enumerate() {
             // Directional casters can be upstream of the receiver's near plane.
             if !no_frustum
                 && (!frustum.intersects_obb(aabb, &affine, false, true)
                     || bounds[index].is_some_and(|bounds| {
-                        aabb_is_outside_directional_shadow_receiver_bounds(aabb, transform, &bounds)
+                        caster
+                            .get_or_init(|| ShadowCasterBounds::new(aabb, transform))
+                            .as_ref()
+                            .is_some_and(|caster| {
+                                caster_is_outside_directional_shadow_receiver_bounds(
+                                    caster, &bounds,
+                                )
+                            })
                     }))
             {
                 continue;
@@ -1053,39 +1061,51 @@ fn frustum_corners_with_temporal_jitter_margin(
     Some(corners)
 }
 
+/// World-space bounds of a shadow caster, shared by its tests against the
+/// receivers of all cascades.
+struct ShadowCasterBounds {
+    center: DVec4,
+    center_magnitude: DVec4,
+    half_extents: DVec4,
+}
+
+impl ShadowCasterBounds {
+    /// `None` for invalid bounds.
+    fn new(aabb: &Aabb, model_to_world: &GlobalTransform) -> Option<Self> {
+        let center = aabb.center.as_dvec3();
+        let half_extents = aabb.half_extents.as_dvec3();
+        let model_to_world = model_to_world.to_matrix().as_dmat4();
+        if !center.is_finite()
+            || !half_extents.is_finite()
+            || half_extents.min_element() < 0.0
+            || !model_to_world.is_finite()
+        {
+            return None;
+        }
+        let center = center.extend(1.0);
+        let magnitude = model_to_world.abs();
+        Some(Self {
+            center: model_to_world * center,
+            center_magnitude: magnitude * center.abs(),
+            half_extents: magnitude * half_extents.extend(0.0),
+        })
+    }
+}
+
 /// Returns true only when the complete projected mesh AABB misses the receiver
 /// hull. Invalid or non-affine bounds stay visible to preserve correctness.
-fn aabb_is_outside_directional_shadow_receiver_bounds(
-    aabb: &Aabb,
-    model_to_world: &GlobalTransform,
+fn caster_is_outside_directional_shadow_receiver_bounds(
+    caster: &ShadowCasterBounds,
     receiver: &DirectionalShadowReceiverBounds,
 ) -> bool {
-    let center = aabb.center.as_dvec3();
-    let half_extents = aabb.half_extents.as_dvec3();
-    let model_to_world = model_to_world.to_matrix().as_dmat4();
-    if !center.is_finite()
-        || !half_extents.is_finite()
-        || half_extents.x < 0.0
-        || half_extents.y < 0.0
-        || half_extents.z < 0.0
-        || !model_to_world.is_finite()
-    {
-        return false;
-    }
-
-    let local_center = center.extend(1.0);
-    let local_half_extents = half_extents.extend(0.0);
-    let world_center = model_to_world * local_center;
-    let world_center_magnitude = model_to_world.abs() * local_center.abs();
-    let world_half_extents = model_to_world.abs() * local_half_extents;
-    let clip_center = receiver.clip_from_world * world_center;
-    let clip_center_magnitude = receiver.clip_from_world.abs() * world_center_magnitude;
-    let clip_half_extents = receiver.clip_from_world.abs() * world_half_extents;
-    let error = (clip_center_magnitude.truncate().truncate()
-        + clip_half_extents.truncate().truncate())
-        * (64.0 * f32::EPSILON as f64);
-    let center = clip_center.truncate().truncate();
-    let half_extents = clip_half_extents.truncate().truncate();
+    // Only light-space X and Y are tested.
+    let [x, y] = [0, 1].map(|row| receiver.clip_from_world.row(row));
+    let project = |x: DVec4, y: DVec4, v: DVec4| DVec2::new(x.dot(v), y.dot(v));
+    let center = project(x, y, caster.center);
+    let (x, y) = (x.abs(), y.abs());
+    let half_extents = project(x, y, caster.half_extents);
+    let error =
+        (project(x, y, caster.center_magnitude) + half_extents) * (64.0 * f32::EPSILON as f64);
     if !center.is_finite() || !half_extents.is_finite() || !error.is_finite() {
         return false;
     }
@@ -1913,7 +1933,13 @@ mod directional_shadow_receiver_tests {
         world.init_resource::<DirectionalShadowCasterPublication>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
-        schedule.add_systems((check_point_light_mesh_visibility, publish_shadow_caster_visibility).chain());
+        schedule.add_systems(
+            (
+                check_point_light_mesh_visibility,
+                publish_shadow_caster_visibility,
+            )
+                .chain(),
+        );
         schedule.run(world);
         let spot_list = |world: &World| {
             world
@@ -2092,7 +2118,13 @@ mod directional_shadow_receiver_tests {
         world.init_resource::<DirectionalShadowCasterPublication>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
-        schedule.add_systems((check_dir_light_mesh_visibility, publish_shadow_caster_visibility).chain());
+        schedule.add_systems(
+            (
+                check_dir_light_mesh_visibility,
+                publish_shadow_caster_visibility,
+            )
+                .chain(),
+        );
         schedule.run(world);
         let list = |world: &World| {
             world
@@ -2206,6 +2238,16 @@ mod directional_shadow_receiver_tests {
                 .len(),
             1
         );
+    }
+
+    fn aabb_is_outside_directional_shadow_receiver_bounds(
+        aabb: &Aabb,
+        model_to_world: &GlobalTransform,
+        receiver: &DirectionalShadowReceiverBounds,
+    ) -> bool {
+        ShadowCasterBounds::new(aabb, model_to_world).is_some_and(|caster| {
+            caster_is_outside_directional_shadow_receiver_bounds(&caster, receiver)
+        })
     }
 
     fn receiver_bounds(min: DVec2, max: DVec2) -> DirectionalShadowReceiverBounds {
