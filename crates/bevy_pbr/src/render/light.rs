@@ -1,3 +1,7 @@
+use super::{
+    shadow_retention::ShadowMapDrawing,
+    spot_shadow_tiles::{ShadowTile, ShadowViewer, SpotShadowLayout},
+};
 use crate::air::DimmedByAir;
 use crate::*;
 use alloc::sync::Arc;
@@ -134,6 +138,10 @@ pub struct ExtractedDirectionalLight {
     pub sun_disk_intensity: f32,
 }
 
+/// The first of the bits of [`GpuClusteredLight::flags`](crate::GpuClusteredLight) that
+/// say where the shadow map of a spot light lies.
+const SHADOW_TILE_SHIFT: u32 = 8;
+
 // NOTE: These must match the bit flags in bevy_pbr/src/render/mesh_view_types.wesl!
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -222,8 +230,6 @@ pub struct GpuLights {
     cluster_factors: Vec4,
     n_directional_lights: u32,
     material_response_light_mask: u32,
-    // offset from spot light's light index to spot light's shadow map index
-    spot_light_shadowmap_offset: i32,
     ambient_light_flags: u32,
     // this is unused if we have access to storage buffers, in which case rect lights are clustered
     n_rect_lights: u32,
@@ -738,8 +744,6 @@ pub fn extract_lights(
             (spot_light.inner_angle.min(outer_angle), outer_angle)
         };
 
-        let texel_size = 2.0 * ops::tan(outer_angle) / directional_light_shadow_map.size as f32;
-
         let mut entity_commands = commands.entity(render_entity);
         let extracted_spot_light = ExtractedPointLight {
             color: spot_light.color.into(),
@@ -756,9 +760,11 @@ pub fn extract_lights(
             shadow_maps_enabled: spot_light.shadow_maps_enabled,
             contact_shadows_enabled: spot_light.contact_shadows_enabled,
             shadow_depth_bias: spot_light.shadow_depth_bias,
-            // The factor of SQRT_2 is for the worst-case diagonal offset
+            // The factor of SQRT_2 is for the worst-case diagonal offset. `prepare_lights`
+            // decides on the size of the map, and divides by the number of texels.
             shadow_normal_bias: spot_light.shadow_normal_bias
-                * texel_size
+                * 2.0
+                * ops::tan(outer_angle)
                 * core::f32::consts::SQRT_2,
             shadow_map_near_z: spot_light.shadow_map_near_z,
             spot_light_angles: Some((inner_angle, outer_angle)),
@@ -1087,6 +1093,9 @@ fn retain_shadow_array<'a>(
 pub struct ShadowMapLayer {
     texture: TextureId,
     layer: u32,
+    /// The part of the layer that holds the map: the offset and then the size. `None`
+    /// for a map that has the layer for itself.
+    tile: Option<UVec4>,
 }
 
 impl ShadowMapLayer {
@@ -1094,18 +1103,46 @@ impl ShadowMapLayer {
         Self {
             texture,
             layer: (light_index * 6 + face) as u32,
+            tile: None,
         }
     }
 
     fn directional(texture: TextureId, layer: u32) -> Self {
-        Self { texture, layer }
-    }
-
-    pub(crate) fn spot(texture: TextureId, cascades: usize, light_index: usize) -> Self {
         Self {
             texture,
-            layer: (cascades + light_index) as u32,
+            layer,
+            tile: None,
         }
+    }
+
+    fn spot(texture: TextureId, cascades: usize, page_size: u32, tile: &ShadowTile) -> Self {
+        Self {
+            texture,
+            layer: cascades as u32 + tile.page,
+            tile: (tile.size != page_size)
+                .then(|| UVec4::new(tile.origin.x, tile.origin.y, tile.size, tile.size)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test(texture: TextureId, layer: u32, tile: Option<UVec4>) -> Self {
+        Self {
+            texture,
+            layer,
+            tile,
+        }
+    }
+
+    /// Whether drawing into one of the two changes the other.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.texture == other.texture
+            && self.layer == other.layer
+            && match (self.tile, other.tile) {
+                (Some(a), Some(b)) => {
+                    a.xy().cmplt(b.xy() + b.zw()).all() && b.xy().cmplt(a.xy() + a.zw()).all()
+                }
+                _ => true,
+            }
     }
 }
 
@@ -1240,8 +1277,16 @@ pub fn prepare_lights(
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
     ),
-    (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
+    (
+        existing_shadow_views,
+        mut spot_shadow_layout,
+        spot_light_shadow_maps,
+        mut light_key_cache,
+        mut specialized_shadow_material_pipeline_cache,
+    ): (
         Query<&ShadowView>,
+        Local<SpotShadowLayout>,
+        Res<SpotLightShadowMaps>,
         ResMut<LightKeyCache>,
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
@@ -1418,18 +1463,72 @@ pub fn prepare_lights(
             .reserve(point_light_entities.len());
     }
 
+    // iterate the views once to find the maximum number of cascade shadowmaps we will need
+    let mut num_directional_cascades_enabled = 0usize;
+    for (
+        _entity,
+        _camera_main_entity,
+        _extracted_view,
+        _clusters,
+        maybe_layers,
+        _no_indirect_drawing,
+        _maybe_ambient_override,
+    ) in sorted_cameras
+        .0
+        .iter()
+        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
+    {
+        let mut num_directional_cascades_for_this_view = 0usize;
+        let render_layers = maybe_layers.unwrap_or_default();
+
+        for light_entity in directional_light_entities.iter() {
+            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
+            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
+                num_directional_cascades_for_this_view += light
+                    .cascade_shadow_config
+                    .bounds
+                    .len()
+                    .min(MAX_CASCADES_PER_LIGHT);
+            }
+        }
+
+        num_directional_cascades_enabled = num_directional_cascades_enabled
+            .max(num_directional_cascades_for_this_view)
+            .min(max_texture_array_layers);
+    }
+
+    // Spot lights with shadows come first among the spot lights.
+    let spot_lights_with_shadows = point_light_entities
+        .iter()
+        .skip(point_light_count)
+        .take(spot_light_shadow_maps_count)
+        .map(|entity| point_lights.get(*entity).unwrap());
+    let directional_shadow_map_size = (directional_light_shadow_map.size as u32)
+        .min(render_device.limits().max_texture_dimension_2d);
+    let spot_shadow_tiles = spot_shadow_layout.update(
+        &spot_light_shadow_maps,
+        spot_lights_with_shadows.map(|(_, main_entity, light, ..)| (*main_entity, light)),
+        &views
+            .iter()
+            .map(|(_, _, view, ..)| ShadowViewer::new(view))
+            .collect::<Vec<_>>(),
+        directional_shadow_map_size,
+        max_texture_array_layers.saturating_sub(num_directional_cascades_enabled) as u32,
+    );
+
     global_clusterable_object_meta.gpu_clustered_lights.clear();
 
     for (index, entity) in point_light_entities.iter().enumerate() {
         let light = point_lights.get(*entity).unwrap().2;
+        let shadow_tile = index
+            .checked_sub(point_light_count)
+            .and_then(|index| spot_shadow_tiles.get(index));
 
         let mut flags = PointLightFlags::NONE;
 
         // Lights are sorted, shadow enabled lights are first
         if light.shadow_maps_enabled
-            && (index < point_light_shadow_maps_count
-                || (light.spot_light_angles.is_some()
-                    && index - point_light_count < spot_light_shadow_maps_count))
+            && (index < point_light_shadow_maps_count || shadow_tile.is_some())
         {
             flags |= PointLightFlags::SHADOW_MAPS_ENABLED;
         }
@@ -1500,9 +1599,18 @@ pub fn prepare_lights(
                     .xyz()
                     .extend(1.0 / (light.range * light.range)),
                 position_radius: light.transform.translation().extend(light.radius),
-                flags: flags.bits(),
+                flags: flags.bits()
+                    | shadow_tile.map_or(0, |tile| {
+                        tile.bits(
+                            directional_shadow_map_size,
+                            num_directional_cascades_enabled as u32,
+                        ) << SHADOW_TILE_SHIFT
+                    }),
                 shadow_depth_bias: light.shadow_depth_bias,
-                shadow_normal_bias: light.shadow_normal_bias,
+                shadow_normal_bias: match shadow_tile {
+                    Some(tile) => light.shadow_normal_bias / tile.texels_across_cone(),
+                    None => light.shadow_normal_bias,
+                },
                 shadow_map_near_z: light.shadow_map_near_z,
                 spot_light_tan_angle,
                 decal_index: decals
@@ -1556,40 +1664,6 @@ pub fn prepare_lights(
                 global_clusterable_object_meta.gpu_clustered_lights.len()
             );
         }
-    }
-
-    // iterate the views once to find the maximum number of cascade shadowmaps we will need
-    let mut num_directional_cascades_enabled = 0usize;
-    for (
-        _entity,
-        _camera_main_entity,
-        _extracted_view,
-        _clusters,
-        maybe_layers,
-        _no_indirect_drawing,
-        _maybe_ambient_override,
-    ) in sorted_cameras
-        .0
-        .iter()
-        .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
-    {
-        let mut num_directional_cascades_for_this_view = 0usize;
-        let render_layers = maybe_layers.unwrap_or_default();
-
-        for light_entity in directional_light_entities.iter() {
-            let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
-            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
-                num_directional_cascades_for_this_view += light
-                    .cascade_shadow_config
-                    .bounds
-                    .len()
-                    .min(MAX_CASCADES_PER_LIGHT);
-            }
-        }
-
-        num_directional_cascades_enabled = num_directional_cascades_enabled
-            .max(num_directional_cascades_for_this_view)
-            .min(max_texture_array_layers);
     }
 
     global_clusterable_object_meta
@@ -1654,13 +1728,11 @@ pub fn prepare_lights(
         &render_device,
         TextureDescriptor {
             size: Extent3d {
-                width: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                height: (directional_light_shadow_map.size as u32)
-                    .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
+                width: directional_shadow_map_size,
+                height: directional_shadow_map_size,
+                depth_or_array_layers: (num_directional_cascades_enabled as u32
+                    + spot_shadow_layout.pages())
+                .max(1),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1805,59 +1877,51 @@ pub fn prepare_lights(
             (_, spot_light_frustum),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        let Some(tile) = spot_shadow_tiles.get(light_index) else {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
             );
             continue;
-        }
+        };
 
         // Spot light shadow maps are shared across all cameras,
         // so the retained view entity must not include the camera.
         let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
+        let lease = ShadowMapLayer::spot(
+            directional_light_depth_texture.texture.id(),
+            num_directional_cascades_enabled,
+            directional_shadow_map_size,
+            tile,
+        );
 
-        if point_and_spot_light_view_entities.0.len() != 1 {
+        let is_new = point_and_spot_light_view_entities.0.len() != 1;
+        if is_new {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
             );
-            let view_light_entity = commands.spawn_empty().id();
-
-            create_spot_shadow_map(
-                &mut commands,
-                &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
-                directional_light_depth_texture,
-                view_light_entity,
-                (light_entity, light_main_entity, light, light_render_layers),
-                spot_light_frustum,
-                directional_light_shadow_map.size as u32,
-                gpu_preprocessing_support.max_supported_mode,
-            );
-
-            point_and_spot_light_view_entities.0 = vec![view_light_entity];
-        } else if changed_point_lights.get(*light_entity).is_ok()
+            point_and_spot_light_view_entities.0 = vec![commands.spawn_empty().id()];
+        }
+        // There should only be one view light entity for spotlights
+        let view_light_entity = point_and_spot_light_view_entities.0[0];
+        if is_new
+            || changed_point_lights.get(*light_entity).is_ok()
             || existing_shadow_views
-                .get(point_and_spot_light_view_entities.0[0])
+                .get(view_light_entity)
                 .ok()
                 .map(|shadow_view| shadow_view.layer)
-                != Some(ShadowMapLayer::spot(
-                    directional_light_depth_texture.texture.id(),
-                    num_directional_cascades_enabled,
-                    light_index,
-                ))
+                != Some(lease)
         {
             create_spot_shadow_map(
                 &mut commands,
                 &mut directional_light_depth_attachments,
-                (num_directional_cascades_enabled, light_index),
+                (lease, tile),
+                light_index,
                 directional_light_depth_texture,
-                // There should only be one view light entity for spotlights
-                point_and_spot_light_view_entities.0[0],
+                view_light_entity,
                 (light_entity, light_main_entity, light, light_render_layers),
                 spot_light_frustum,
-                directional_light_shadow_map.size as u32,
                 gpu_preprocessing_support.max_supported_mode,
             );
         }
@@ -2016,11 +2080,6 @@ pub fn prepare_lights(
             cluster_dimensions: clusters.dimensions.extend(n_clusters),
             n_directional_lights: num_directional_lights_for_this_view as u32,
             material_response_light_mask,
-            // spotlight shadow maps are stored in the directional light array, starting at num_directional_cascades_enabled.
-            // the spot lights themselves start in the light array at point_light_count. so to go from light
-            // index to shadow map index, we need to subtract point light count and add directional shadowmap count.
-            spot_light_shadowmap_offset: num_directional_cascades_enabled as i32
-                - point_light_count as i32,
             ambient_light_flags: ambient_light_flags.bits(),
             n_rect_lights: 0,
             rect_lights: [GpuRectLight::default(); MAX_RECT_LIGHTS],
@@ -2425,7 +2484,8 @@ fn create_point_shadow_maps(
 fn create_spot_shadow_map(
     commands: &mut Commands,
     directional_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
-    (num_directional_cascades_enabled, light_index): (usize, usize),
+    (lease, tile): (ShadowMapLayer, &ShadowTile),
+    light_index: usize,
     directional_light_depth_texture: &ShadowTextureArray,
     view_light_entity: Entity,
     (light_entity, light_main_entity, light, light_render_layers): (
@@ -2435,7 +2495,6 @@ fn create_spot_shadow_map(
         &RenderLayers,
     ),
     spot_light_frustum: Option<&Frustum>,
-    directional_light_shadow_map_size: u32,
     gpu_preprocessing_support_max_supported_mode: GpuPreprocessingMode,
 ) {
     let spot_world_from_view = spot_light_world_from_view(&light.transform);
@@ -2443,13 +2502,8 @@ fn create_spot_shadow_map(
 
     let angle = light.spot_light_angles.expect("lights should be sorted so that \
                 [point_light_count..point_light_count + spot_light_shadow_maps_count] are spot lights").1;
-    let spot_projection = spot_light_clip_from_view(angle, light.shadow_map_near_z);
+    let spot_projection = tile.widen(spot_light_clip_from_view(angle, light.shadow_map_near_z));
 
-    let lease = ShadowMapLayer::spot(
-        directional_light_depth_texture.texture.id(),
-        num_directional_cascades_enabled,
-        light_index,
-    );
     let base_array_layer = lease.layer;
 
     let depth_attachment = directional_light_depth_attachments
@@ -2489,12 +2543,7 @@ fn create_spot_shadow_map(
         },
         ExtractedView {
             retained_view_entity,
-            viewport: UVec4::new(
-                0,
-                0,
-                directional_light_shadow_map_size,
-                directional_light_shadow_map_size,
-            ),
+            viewport: UVec4::new(0, 0, tile.size, tile.size),
             world_from_view: spot_world_from_view,
             clip_from_view: spot_projection,
             clip_from_world: None,
@@ -2857,9 +2906,11 @@ pub fn queue_shadows(
     specialized_material_pipeline_cache: Res<SpecializedShadowMaterialPipelineCache>,
     mut pending_shadow_queues: ResMut<PendingShadowQueues>,
     dirty_specializations: Res<DirtySpecializations>,
+    retained_shadow_maps: Res<RetainedShadowMaps>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
     for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
+        let is_spot = matches!(light_entity, LightEntity::Spot { .. });
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
@@ -2892,6 +2943,20 @@ pub fn queue_shadows(
             .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
         {
             shadow_phase.remove(main_entity);
+        }
+
+        // Casters that began to move, or that came to rest, change their batch set.
+        if is_spot && !retained_shadow_maps.reclassified().is_empty() {
+            for (&render_entity, &main_entity) in visible_entities.iter_visible() {
+                if retained_shadow_maps.reclassified().contains(&main_entity)
+                    && shadow_phase.contains(main_entity)
+                {
+                    shadow_phase.remove(main_entity);
+                    view_pending_shadow_queues
+                        .prev_frame
+                        .insert((render_entity, main_entity));
+                }
+            }
         }
 
         // Now iterate through all newly-visible entities and those needing respecialization.
@@ -2953,6 +3018,7 @@ pub fn queue_shadows(
             };
 
             let batch_set_key = ShadowBatchSetKey {
+                moving: is_spot && retained_shadow_maps.is_moving(*main_entity),
                 pipeline: pipeline_id,
                 draw_function,
                 material_bind_group_index,
@@ -2995,6 +3061,10 @@ pub struct Shadow {
 /// multi-draw is in use.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShadowBatchSetKey {
+    /// Whether the caster moves, in the map of a spot light. Such casters are drawn
+    /// on top of the others, which stay in a copy of the map.
+    pub moving: bool,
+
     /// The identifier of the render pipeline.
     pub pipeline: CachedRenderPipelineId,
 
@@ -3228,40 +3298,131 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .get(&view_light_entity)
         .copied();
     let retained = world.resource::<RetainedShadowMaps>();
+    let pipeline_cache = world.resource::<PipelineCache>();
     // The late pass adds to the map that the early pass has just drawn.
-    if !IS_LATE
-        && !retained.admit(
+    let drawing = if IS_LATE {
+        ShadowMapDrawing::Whole
+    } else {
+        retained.admit(
             view_light.layer,
             extracted_light_view,
             shadow_phase,
             scissor,
-            world.resource::<PipelineCache>(),
+            pipeline_cache,
         )
-    {
+    };
+    if drawing == ShadowMapDrawing::Keep {
         return;
     }
 
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
-    let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
+    let copy = match drawing {
+        ShadowMapDrawing::OnCopy { draw_copy } => {
+            let Some(copy) = retained.copy(&extracted_light_view.retained_view_entity) else {
+                retained.forget(view_light.layer);
+                return;
+            };
+            if draw_copy {
+                let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                    label: Some("shadow_resting_casters"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(depth_attachment(
+                        &copy.view,
+                        LoadOp::Clear(0.0),
+                    )),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Err(err) = shadow_phase.render_batch_sets(
+                    &mut render_pass,
+                    world,
+                    view_light_entity,
+                    |key| !key.moving,
+                ) {
+                    retained.forget(view_light.layer);
+                    error!("Error encountered while rendering the shadow phase {err:?}");
+                    return;
+                }
+            }
+            Some(copy)
+        }
+        _ => None,
+    };
+
+    let tile = view_light.layer.tile;
+    // A tile shares its texture layer, so the pass can't clear the attachment.
+    let prepare = match (&copy, tile) {
+        _ if IS_LATE => None,
+        (Some(_), _) => Some(retained.pipelines().copy),
+        (None, Some(_)) => Some(retained.pipelines().clear),
+        (None, None) => None,
+    };
+    let prepare = match prepare.map(|id| pipeline_cache.get_render_pipeline(id)) {
+        Some(None) => {
+            // The pipeline is still being compiled.
+            retained.forget(view_light.layer);
+            return;
+        }
+        Some(pipeline) => pipeline,
+        None => None,
+    };
+    let depth_stencil_attachment = match tile {
+        Some(_) => {
+            let DepthStencilViews::DepthOnly { depth_view } =
+                &view_light.depth_attachment.depth_stencil_views
+            else {
+                unreachable!("shadow maps have no stencil");
+            };
+            depth_attachment(depth_view, LoadOp::Load)
+        }
+        None => view_light.depth_attachment.get_attachment(StoreOp::Store),
+    };
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
-        depth_stencil_attachment,
+        depth_stencil_attachment: Some(depth_stencil_attachment),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
 
-    if let Some(scissor) = scissor {
+    if let Some(tile) = tile {
+        let area = tile.as_vec4();
+        render_pass.set_viewport(area.x, area.y, area.z, area.w, 0.0, 1.0);
+        render_pass.set_scissor_rect(tile.x, tile.y, tile.z, tile.w);
+    } else if let Some(scissor) = scissor {
         render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.z, scissor.w);
     }
+    if let Some(pipeline) = prepare {
+        render_pass.set_render_pipeline(pipeline);
+        if let Some(copy) = &copy {
+            render_pass.set_bind_group(0, &copy.bind_group, &[]);
+        }
+        render_pass.draw(0..3, 0..1);
+    }
 
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+    if let Err(err) =
+        shadow_phase.render_batch_sets(&mut render_pass, world, view_light_entity, |key| {
+            copy.is_none() || key.moving
+        })
+    {
         retained.forget(view_light.layer);
         error!("Error encountered while rendering the shadow phase {err:?}");
+    }
+}
+
+fn depth_attachment(view: &TextureView, load: LoadOp<f32>) -> RenderPassDepthStencilAttachment<'_> {
+    RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(Operations {
+            load,
+            store: StoreOp::Store,
+        }),
+        stencil_ops: None,
     }
 }
 
@@ -3369,6 +3530,7 @@ pub fn extract_shadow_lod_origin(
 mod zero_output_tests {
     #[test]
     fn local_shadow_allocation_tracks_texture_replacement_and_layer_remapping() {
+        use crate::render::spot_shadow_tiles::place_tiles;
         let texture = TextureId::new();
         let replacement = TextureId::new();
         let point = ShadowMapLayer::point(texture, 2, 3);
@@ -3376,12 +3538,18 @@ mod zero_output_tests {
         assert!(point == ShadowMapLayer::point(texture, 2, 3));
         assert!(point != ShadowMapLayer::point(texture, 1, 3));
         assert!(point != ShadowMapLayer::point(replacement, 2, 3));
-        let spot = ShadowMapLayer::spot(texture, 4, 2);
-        assert_eq!(spot.layer, 6);
-        assert!(spot == ShadowMapLayer::spot(texture, 4, 2));
-        assert!(spot != ShadowMapLayer::spot(texture, 3, 2));
-        assert!(spot != ShadowMapLayer::spot(texture, 4, 1));
-        assert!(spot != ShadowMapLayer::spot(replacement, 4, 2));
+        let tiles = place_tiles(&[1024, 512, 512], 1024);
+        let spot = |texture, cascades, tile: usize| {
+            ShadowMapLayer::spot(texture, cascades, 1024, &tiles[tile])
+        };
+        assert_eq!(spot(texture, 4, 0).layer, 4);
+        assert_eq!(spot(texture, 4, 0).tile, None, "it fills the layer");
+        assert_eq!(spot(texture, 4, 2).layer, 5);
+        assert_eq!(spot(texture, 4, 2).tile, Some(UVec4::new(512, 0, 512, 512)));
+        assert!(spot(texture, 4, 2) == spot(texture, 4, 2));
+        assert!(spot(texture, 4, 2) != spot(texture, 3, 2));
+        assert!(spot(texture, 4, 2) != spot(texture, 4, 1));
+        assert!(spot(texture, 4, 2) != spot(replacement, 4, 2));
     }
 
     use super::*;

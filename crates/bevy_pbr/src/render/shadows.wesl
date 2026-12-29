@@ -3,7 +3,8 @@ import package::render::{
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
-        sample_shadow_map, sample_shadow_map_pcss,
+        sample_shadow_map, sample_shadow_map_pcss, spot_shadow_tile,
+        WHOLE_SHADOW_MAP,
     }
 };
 
@@ -110,20 +111,24 @@ fn fetch_spot_shadow(
     let depth = near_z / -projected_position.z;
 
     // If soft shadows are enabled, use the PCSS path.
-    let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    let tile = spot_shadow_tile((*light).flags);
+    let tile_uv = tile.xy + shadow_uv * tile.z;
+    let array_index = i32(tile.w);
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
-            shadow_uv,
+            tile_uv,
             depth,
             array_index,
             frag_coord_xy,
             SPOT_SHADOW_TEXEL_SIZE,
             (*light).soft_shadow_size,
+            tile.z,
+            vec4(tile.xy, tile.xy + tile.z),
         );
     }
 
     return sample_shadow_map(
-        shadow_uv,
+        tile_uv,
         depth,
         array_index,
         frag_coord_xy,
@@ -207,6 +212,8 @@ fn sample_directional_cascade(
             frag_coord_xy,
             texel_size,
             (*light).soft_shadow_size,
+            1.0,
+            WHOLE_SHADOW_MAP,
         );
     }
 

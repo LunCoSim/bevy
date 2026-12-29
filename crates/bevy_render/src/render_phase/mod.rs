@@ -1186,6 +1186,18 @@ where
         world: &'w World,
         view: Entity,
     ) -> Result<(), DrawError> {
+        self.render_batch_sets(render_pass, world, view, |_| true)
+    }
+
+    /// Like [`Self::render`], but only for the items whose batch set key fulfils a
+    /// condition.
+    pub fn render_batch_sets<'w>(
+        &self,
+        render_pass: &mut TrackedRenderPass<'w>,
+        world: &'w World,
+        view: Entity,
+        condition: impl Fn(&BPI::BatchSetKey) -> bool,
+    ) -> Result<(), DrawError> {
         {
             let draw_functions = world.resource::<DrawFunctions<BPI>>();
             let mut draw_functions = draw_functions.write();
@@ -1194,9 +1206,9 @@ where
             // locks.
         }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
-        self.render_unbatchable_meshes(render_pass, world, view)?;
-        self.render_non_meshes(render_pass, world, view)?;
+        self.render_batchable_meshes(render_pass, world, view, &condition)?;
+        self.render_unbatchable_meshes(render_pass, world, view, &condition)?;
+        self.render_non_meshes(render_pass, world, view, &condition)?;
 
         Ok(())
     }
@@ -1207,6 +1219,7 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        condition: &impl Fn(&BPI::BatchSetKey) -> bool,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
@@ -1226,6 +1239,9 @@ where
                 for ((batch_set_key, bin_key), batch_set) in
                     self.batchable_meshes.keys().zip(batch_sets.iter())
                 {
+                    if !condition(batch_set_key) {
+                        continue;
+                    }
                     for batch in batch_set {
                         let binned_phase_item = BPI::new(
                             batch_set_key.clone(),
@@ -1251,6 +1267,9 @@ where
                 for (batch, (batch_set_key, bin_key)) in
                     batch_set.iter().zip(self.batchable_meshes.keys())
                 {
+                    if !condition(batch_set_key) {
+                        continue;
+                    }
                     let binned_phase_item = BPI::new(
                         batch_set_key.clone(),
                         bin_key.clone(),
@@ -1281,6 +1300,9 @@ where
                     )
                     .zip(batch_sets.iter())
                 {
+                    if !condition(batch_set_key) {
+                        continue;
+                    }
                     let batch = &batch_set.first_batch;
 
                     let batch_set_index = if multi_draw_indirect_count_supported {
@@ -1329,11 +1351,15 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        condition: &impl Fn(&BPI::BatchSetKey) -> bool,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
         for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
+            if !condition(batch_set_key) {
+                continue;
+            }
             let unbatchable_entities =
                 &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
@@ -1395,11 +1421,15 @@ where
         render_pass: &mut TrackedRenderPass<'w>,
         world: &'w World,
         view: Entity,
+        condition: &impl Fn(&BPI::BatchSetKey) -> bool,
     ) -> Result<(), DrawError> {
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
         for ((batch_set_key, bin_key), non_mesh_entities) in &self.non_mesh_items {
+            if !condition(batch_set_key) {
+                continue;
+            }
             for (main_entity, entity) in non_mesh_entities.entities.iter() {
                 // Come up with a fake batch range and extra index. The draw
                 // function is expected to manage any sort of batching logic itself.
@@ -1442,6 +1472,12 @@ where
     /// Whether the phase has an item for the given entity.
     pub fn contains(&self, main_entity: MainEntity) -> bool {
         self.cached_entity_bin_keys.contains_key(&main_entity)
+    }
+
+    /// The batch set key of an entity in the phase.
+    pub fn batch_set_key(&self, main_entity: MainEntity) -> Option<&BPI::BatchSetKey> {
+        let cached = self.cached_entity_bin_keys.get(&main_entity)?;
+        Some(&cached.cached_bin_key.as_ref()?.batch_set_key)
     }
 
     /// Whether the phase has a mesh in a bin with the given key.

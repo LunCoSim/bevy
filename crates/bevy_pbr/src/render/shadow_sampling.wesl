@@ -1,4 +1,5 @@
 import package::render::{
+    mesh_view_types::POINT_LIGHT_FLAGS_SHADOW_TILE_SHIFT,
     mesh_view_bindings as view_bindings,
     utils::interleaved_gradient_noise,
     utils,
@@ -65,6 +66,24 @@ fn search_for_blockers_in_shadow_map_hardware(
 
 // Numbers determined by trial and error that gave nice results.
 const SPOT_SHADOW_TEXEL_SIZE: f32 = 0.0134277345;
+/// The texels around the map of a spot light that lie outside its cone. This must match
+/// `TILE_BORDER` in `spot_shadow_tiles.rs`.
+const SPOT_SHADOW_BORDER: f32 = 4.0;
+
+/// Where the shadow map of a spot light lies in the array of directional shadow maps:
+/// the offset, the scale and the array layer. This must match `ShadowTile::bits`.
+fn spot_shadow_tile(light_flags: u32) -> vec4<f32> {
+    let bits = light_flags >> POINT_LIGHT_FLAGS_SHADOW_TILE_SHIFT;
+    let layer = bits & 0xffu;
+    let size = 1.0 / f32(1u << ((bits >> 8u) & 0x7u));
+    let origin = vec2(f32((bits >> 11u) & 0x1fu), f32((bits >> 16u) & 0x1fu)) / 32.0;
+    let texels = f32(textureDimensions(view_bindings::directional_shadow_textures).x);
+    let border = SPOT_SHADOW_BORDER / texels;
+    return vec4(origin + border, size - 2.0 * border, f32(layer));
+}
+
+/// The bounds of a shadow map that has a texture layer for itself.
+const WHOLE_SHADOW_MAP: vec4<f32> = vec4(0.0, 0.0, 1.0, 1.0);
 const POINT_SHADOW_SCALE: f32 = 0.003;
 const POINT_SHADOW_TEMPORAL_OFFSET_SCALE: f32 = 0.5;
 
@@ -178,6 +197,7 @@ fn sample_shadow_map_jimenez_fourteen(
     texel_size: f32,
     blur_size: f32,
     temporal: bool,
+    bounds: vec4<f32>,
 ) -> f32 {
     let rotation_matrix = random_rotation_matrix(frag_coord_xy, temporal);
     let uv_offset_scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size);
@@ -193,14 +213,14 @@ fn sample_shadow_map_jimenez_fourteen(
     let sample_offset7 = (rotation_matrix * utils::SPIRAL_OFFSET_7_) * uv_offset_scale;
 
     var sum = 0.0;
-    sum += sample_shadow_map_hardware(light_local + sample_offset0, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset1, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset2, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset3, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset4, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset5, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset6, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset7, depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset0, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset1, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset2, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset3, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset4, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset5, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset6, bounds.xy, bounds.zw), depth, array_index);
+    sum += sample_shadow_map_hardware(clamp(light_local + sample_offset7, bounds.xy, bounds.zw), depth, array_index);
     return sum / 8.0;
 }
 
@@ -220,6 +240,7 @@ fn search_for_blockers_in_shadow_map(
     array_index: i32,
     texel_size: f32,
     search_size: f32,
+    bounds: vec4<f32>,
 ) -> f32 {
     let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
     let uv_offset_scale = search_size / (texel_size * shadow_map_size);
@@ -234,14 +255,14 @@ fn search_for_blockers_in_shadow_map(
     let offset7 = D3D_SAMPLE_POINT_POSITIONS[7] * uv_offset_scale;
 
     var sum = vec2(0.0);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset0, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset1, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset2, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset3, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset4, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset5, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset6, depth, array_index);
-    sum += search_for_blockers_in_shadow_map_hardware(light_local + offset7, depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset0, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset1, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset2, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset3, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset4, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset5, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset6, bounds.xy, bounds.zw), depth, array_index);
+    sum += search_for_blockers_in_shadow_map_hardware(clamp(light_local + offset7, bounds.xy, bounds.zw), depth, array_index);
 
     if (sum.y == 0.0) {
         return 0.0;
@@ -278,7 +299,7 @@ fn sample_shadow_map(
     return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true);
+        light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true, WHOLE_SHADOW_MAP);
     @elif(SHADOW_FILTER_METHOD_HARDWARE_2X2)
     return sample_shadow_map_hardware(light_local, depth, array_index);
     @else
@@ -300,6 +321,9 @@ fn sample_shadow_map(
 ///
 /// A good overview of the technique:
 /// <https://medium.com/@varunm100/soft-shadows-for-mobile-ar-9e8da2e6f4ba>
+///
+/// `scale` is the part of the texture's width that the map takes up, and no sample is
+/// taken outside `bounds`.
 fn sample_shadow_map_pcss(
     light_local: vec2<f32>,
     depth: f32,
@@ -307,13 +331,15 @@ fn sample_shadow_map_pcss(
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
     light_size: f32,
+    scale: f32,
+    bounds: vec4<f32>,
 ) -> f32 {
     // Determine the average Z value of the closest blocker.
     let z_blocker = search_for_blockers_in_shadow_map(
-        light_local, depth, array_index, texel_size, light_size);
+        light_local, depth, array_index, texel_size, light_size * scale, bounds);
 
     // Don't let the blur size go below 0.5, or shadows will look unacceptably aliased.
-    let blur_size = max((z_blocker - depth) * light_size / depth, 0.5);
+    let blur_size = max((z_blocker - depth) * light_size * scale / depth, 0.5);
 
     // FIXME: We can't use Castano '13 here because that has a hard-wired fixed
     // size. So we instead use Jimenez '14 unconditionally. In the non-temporal
@@ -322,10 +348,10 @@ fn sample_shadow_map_pcss(
     // provide better blurs.
     @if(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true);
+        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true, bounds);
     @else   // SHADOW_FILTER_METHOD_TEMPORAL
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false);
+        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false, bounds);
 }
 
 // NOTE: Due to the non-uniform control flow in `shadows::fetch_point_shadow`,
