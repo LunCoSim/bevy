@@ -29,7 +29,7 @@ const TLAS_BUILDS_BEFORE_DELETION_ALLOWED: usize = 2;
 
 #[derive(Resource, Default)]
 pub struct BlasManager {
-    blas: HashMap<AssetId<Mesh>, Blas>,
+    blas: HashMap<AssetId<Mesh>, RetainedBlas>,
     /// Compatibility of resident mesh assets, independent of whether any instance currently
     /// requests a BLAS. A mesh can acquire its first raytracing instance long after extraction.
     compatible_meshes: HashSet<AssetId<Mesh>>,
@@ -38,12 +38,12 @@ pub struct BlasManager {
     /// BLAS that are pending deletion, one batch per TLAS build. The back batch collects
     /// retirements since the last build, and every batch ahead of it has one more build to wait
     /// out.
-    pending_deletions: VecDeque<Vec<Blas>>,
+    pending_deletions: VecDeque<Vec<RetainedBlas>>,
 }
 
 impl BlasManager {
     pub fn get(&self, mesh: &AssetId<Mesh>) -> Option<&Blas> {
-        self.blas.get(mesh)
+        self.blas.get(mesh).map(|blas| &**blas)
     }
 
     pub fn device_address(&self, mesh: &AssetId<Mesh>) -> Option<u64> {
@@ -61,7 +61,7 @@ impl BlasManager {
     }
 
     fn insert(&mut self, mesh: AssetId<Mesh>, blas: Blas) {
-        if let Some(old) = self.blas.insert(mesh, blas) {
+        if let Some(old) = self.blas.insert(mesh, RetainedBlas::new(blas)) {
             self.retire(old);
         }
 
@@ -89,7 +89,7 @@ impl BlasManager {
         !self.blas.contains_key(&id) && self.compatible_meshes.contains(&id)
     }
 
-    fn retire(&mut self, blas: Blas) {
+    fn retire(&mut self, blas: RetainedBlas) {
         match self.pending_deletions.back_mut() {
             Some(batch) => batch.push(blas),
             None => self.pending_deletions.push_back(vec![blas]),

@@ -15,7 +15,7 @@ use bevy_render::{
         AccelerationStructureFlags, AccelerationStructureUpdateMode, BindGroup, BindGroupEntries,
         BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferDescriptor, BufferId,
         BufferUsages, CachedComputePipelineId, CommandEncoderDescriptor, ComputePassDescriptor,
-        ComputePipelineDescriptor, CreateTlasDescriptor, PipelineCache, ShaderStages, Tlas,
+        ComputePipelineDescriptor, CreateTlasDescriptor, PipelineCache, RetainedTlas, ShaderStages,
         TlasInstance,
     },
     renderer::{RenderContext, RenderDevice},
@@ -111,7 +111,7 @@ pub struct TlasState {
     double_buffered: bool,
     /// Alternating current/previous acceleration structures. The second is `None` while single
     /// buffered.
-    pub structures: [Option<Tlas>; 2],
+    pub structures: [Option<RetainedTlas>; 2],
     capacity: [u32; 2],
     /// Whether each structure has had a build recorded since its latest allocation.
     pub built: [bool; 2],
@@ -330,14 +330,15 @@ impl TlasState {
         }
 
         let capacity = tlas_capacity_for(needed);
-        self.structures[current_index] = Some(render_device.wgpu_device().create_tlas(
-            &CreateTlasDescriptor {
-                label: Some("tlas"),
-                flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: AccelerationStructureUpdateMode::Build,
-                max_instances: capacity,
-            },
-        ));
+        self.structures[current_index] =
+            Some(RetainedTlas::new(render_device.wgpu_device().create_tlas(
+                &CreateTlasDescriptor {
+                    label: Some("tlas"),
+                    flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: AccelerationStructureUpdateMode::Build,
+                    max_instances: capacity,
+                },
+            )));
         self.capacity[current_index] = capacity;
         self.built[current_index] = false;
         bind_groups.invalid = true;
@@ -528,7 +529,7 @@ fn build_tlas_through_wgpu_core(
     let diagnostics = diagnostics.as_deref();
     let command_encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(command_encoder, "tlas_build");
-    command_encoder.build_acceleration_structures(&[], [&*tlas]);
+    command_encoder.build_acceleration_structures(&[], [&**tlas]);
     time_span.end(command_encoder);
 
     true

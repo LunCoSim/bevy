@@ -1,3 +1,4 @@
+mod acceleration_structure;
 mod atomic_pod;
 mod batched_uniform_buffer;
 mod bind_group;
@@ -16,6 +17,7 @@ mod storage_buffer;
 mod texture;
 mod uniform_buffer;
 
+pub use acceleration_structure::*;
 pub use atomic_pod::*;
 pub use bind_group::*;
 pub use bind_group_entries::*;
