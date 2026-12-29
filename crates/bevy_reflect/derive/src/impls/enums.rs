@@ -145,7 +145,6 @@ pub(crate) fn impl_enum(reflect_enum: &ReflectEnum) -> proc_macro2::TokenStream 
                 #bevy_reflect_path::enums::VariantFieldIter::new(self)
             }
 
-            #[inline]
             fn field_len(&self) -> usize {
                  match #match_this {
                     #(#enum_field_len,)*
@@ -153,7 +152,6 @@ pub(crate) fn impl_enum(reflect_enum: &ReflectEnum) -> proc_macro2::TokenStream 
                 }
             }
 
-            #[inline]
             fn variant_name(&self) -> &str {
                  match #match_this {
                     #(#enum_variant_name,)*
@@ -161,7 +159,6 @@ pub(crate) fn impl_enum(reflect_enum: &ReflectEnum) -> proc_macro2::TokenStream 
                 }
             }
 
-            #[inline]
             fn variant_index(&self) -> usize {
                  match #match_this {
                     #(#enum_variant_index,)*
@@ -169,7 +166,6 @@ pub(crate) fn impl_enum(reflect_enum: &ReflectEnum) -> proc_macro2::TokenStream 
                 }
             }
 
-            #[inline]
             fn variant_type(&self) -> #bevy_reflect_path::enums::VariantType {
                  match #match_this {
                     #(#enum_variant_type,)*
@@ -183,12 +179,10 @@ pub(crate) fn impl_enum(reflect_enum: &ReflectEnum) -> proc_macro2::TokenStream 
         }
 
         impl #impl_generics #bevy_reflect_path::PartialReflect for #enum_path #ty_generics #where_reflect_clause {
-            #[inline]
             fn get_represented_type_info(&self) -> #FQOption<&'static #bevy_reflect_path::TypeInfo> {
                 #FQOption::Some(<Self as #bevy_reflect_path::Typed>::type_info())
             }
 
-            #[inline]
             fn try_apply(
                 &mut self,
                 #ref_value: &dyn #bevy_reflect_path::PartialReflect
