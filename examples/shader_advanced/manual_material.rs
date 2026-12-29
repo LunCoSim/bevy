@@ -209,6 +209,7 @@ impl ErasedRenderAsset for ImageMaterial {
         Ok(PreparedMaterial {
             binding,
             properties: Arc::new(properties),
+            lod_morph: None,
         })
     }
 }

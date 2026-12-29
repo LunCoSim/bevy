@@ -408,6 +408,7 @@ impl Plugin for PbrPlugin {
             .init_gpu_resource::<RetainedShadowMaps>()
             .init_resource::<MovedMeshInstances>()
             .init_resource::<ShadowMapScissors>()
+            .init_resource::<ShadowMapTolerance>()
             .init_resource::<RenderShadowLodOrigin>()
             .add_systems(Render, note_shadow_casters.in_set(RenderSystems::PhaseSort));
 

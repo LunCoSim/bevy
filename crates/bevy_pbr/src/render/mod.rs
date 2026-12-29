@@ -17,6 +17,7 @@ pub use mesh_view_bindings::*;
 pub use morph::*;
 pub use shadow_retention::{
     note_shadow_casters, MovedMeshInstances, RetainedShadowMaps, ShadowMapScissors,
+    ShadowMapTolerance,
 };
 pub use skin::{extract_skins, prepare_skins, skins_use_uniform_buffers, SkinUniforms, MAX_JOINTS};
 

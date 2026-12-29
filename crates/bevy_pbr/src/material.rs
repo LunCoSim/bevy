@@ -201,6 +201,16 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         true
     }
 
+    /// Returns how the shader of [`Material::prepass_vertex_shader`] depends on the
+    /// material and on the camera, if it is known to depend on nothing else.
+    ///
+    /// Without this, the shadow maps that such a material casts into are drawn in
+    /// every frame.
+    #[inline]
+    fn lod_morph(&self) -> Option<LodMorph> {
+        None
+    }
+
     /// Controls if the prepass is enabled for the Material.
     /// For more information about what a prepass is, see the [`bevy_core_pipeline::prepass`] docs.
     #[inline]
@@ -1562,10 +1572,31 @@ pub struct ShadowsDrawFunction;
 #[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct ShadowsDepthOnlyDrawFunction;
 
+/// Describes a vertex shader that moves vertices by their distance from the
+/// camera, and by nothing else that can change.
+///
+/// The position that such a shader gives a vertex depends only on the mesh, the
+/// transform, the values that [`Self::revision`] stands for, and the distance `d`
+/// between the vertex in the mesh and `view.lod_view_world_position`, clamped to
+/// `start..=end`. All vertices of a mesh that lies outside that band therefore
+/// stay where they are while the camera moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodMorph {
+    /// The distance up to which the camera has no influence.
+    pub start: f32,
+    /// The distance from which on the camera has no influence.
+    pub end: f32,
+    /// Changes whenever another value changes that the shader reads from the
+    /// material for the position of a vertex.
+    pub revision: u64,
+}
+
 /// Data prepared for a [`Material`] instance.
 pub struct PreparedMaterial {
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
+    /// See [`Material::lod_morph`].
+    pub lod_morph: Option<LodMorph>,
 }
 
 pub fn base_specialize(
@@ -1792,6 +1823,7 @@ where
 
         Ok(PreparedMaterial {
             binding,
+            lod_morph: material.lod_morph(),
             properties: Arc::new(MaterialProperties {
                 alpha_mode,
                 depth_bias: material.depth_bias(),

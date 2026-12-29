@@ -1464,6 +1464,22 @@ where
             .chain(self.unbatchable_meshes.keys().map(|(key, _)| key))
     }
 
+    /// The entities whose batch set key fulfils a condition, in no fixed order.
+    pub fn entities_in_batch_sets(
+        &self,
+        mut condition: impl FnMut(&BPI::BatchSetKey) -> bool,
+    ) -> impl Iterator<Item = MainEntity> {
+        self.cached_entity_bin_keys
+            .iter()
+            .filter(move |(_, cached)| {
+                cached
+                    .cached_bin_key
+                    .as_ref()
+                    .is_some_and(|key| condition(&key.batch_set_key))
+            })
+            .map(|(entity, _)| *entity)
+    }
+
     pub fn prepare_for_new_frame(&mut self) {
         self.batch_sets.clear();
 
