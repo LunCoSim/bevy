@@ -542,6 +542,13 @@ impl WinitAppRunnerState {
         let mut update_mode = config.update_mode(focused);
         let mut should_update = self.should_update(update_mode);
 
+        #[cfg(target_arch = "wasm32")]
+        let page_hidden = web_sys::window()
+            .and_then(|window| window.document())
+            .is_some_and(|document| document.hidden());
+        #[cfg(not(target_arch = "wasm32"))]
+        let page_hidden = false;
+
         if self.startup_forced_updates > 0 {
             self.startup_forced_updates -= 1;
             // Ensure that an update is triggered on the first iterations for app initialization
@@ -628,7 +635,8 @@ impl WinitAppRunnerState {
         if should_update {
             let (_, windows) = focused_windows_state.get(self.world()).unwrap();
             // If no windows exist, this will evaluate to `true`.
-            let all_invisible = windows.iter().all(|w| !w.1.visible);
+            // A browser does not redraw a hidden page.
+            let all_invisible = page_hidden || windows.iter().all(|w| !w.1.visible);
 
             // Not redrawing, but the timeout elapsed.
             //
@@ -712,7 +720,12 @@ impl WinitAppRunnerState {
                         });
                     }
                     _ => {
-                        event_loop.set_control_flow(ControlFlow::Wait);
+                        event_loop.set_control_flow(if page_hidden {
+                            // The browser itself limits how often a hidden page wakes.
+                            ControlFlow::wait_duration(core::time::Duration::from_millis(100))
+                        } else {
+                            ControlFlow::Wait
+                        });
                     }
                 }
 
