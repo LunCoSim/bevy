@@ -33,6 +33,7 @@ import package::render::shadow_sampling::{
     sample_shadow_map_hardware,
     sample_shadow_cubemap,
     sample_shadow_map,
+    spot_shadow_tile,
     SPOT_SHADOW_TEXEL_SIZE
 };
 import package::render::shadows::{get_cascade_index, world_to_directional_light_local};
@@ -509,13 +510,13 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     // convert to uv coordinates
     let shadow_uv = shadow_xy_ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
 
-    // 0.1 must match POINT_LIGHT_NEAR_Z
-    let depth = 0.1 / -projected_position.z;
+    let depth = (*light).shadow_map_near_z / -projected_position.z;
 
+    let tile = spot_shadow_tile((*light).flags);
     return sample_shadow_map(
-        shadow_uv,
+        tile.xy + shadow_uv * tile.z,
         depth,
-        i32(light_id) + lights.spot_light_shadowmap_offset,
+        i32(tile.w),
         frag_coord_xy,
         SPOT_SHADOW_TEXEL_SIZE
     );

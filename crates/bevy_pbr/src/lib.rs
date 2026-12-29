@@ -192,6 +192,7 @@ impl Plugin for PbrPlugin {
         load_shader_library!(app, "render/clustered_forward.wesl");
         load_shader_library!(app, "render/pbr_lighting.wesl");
         load_shader_library!(app, "render/shadows.wesl");
+        bevy_asset::embedded_asset!(app, "render/shadow_tile.wesl");
         load_shader_library!(app, "deferred/types.wesl");
         load_shader_library!(app, "deferred/functions.wesl");
         load_shader_library!(app, "render/shadow_sampling.wesl");
@@ -409,6 +410,7 @@ impl Plugin for PbrPlugin {
             .init_resource::<MovedMeshInstances>()
             .init_resource::<ShadowMapScissors>()
             .init_resource::<ShadowMapTolerance>()
+            .init_resource::<SpotLightShadowMaps>()
             .init_resource::<RenderShadowLodOrigin>()
             .add_systems(Render, note_shadow_casters.in_set(RenderSystems::PhaseSort));
 

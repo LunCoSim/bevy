@@ -22,6 +22,9 @@ const POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT: u32   = 1u << 3u;
 const POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT: u32            = 1u << 4u;
 const POINT_LIGHT_FLAGS_SPOT_LIGHT_BIT: u32                         = 1u << 5u;
 const POINT_LIGHT_FLAGS_RECT_LIGHT_BIT: u32                         = 1u << 6u;
+/// For spot lights, these bits and the ones above say where the shadow map lies.
+/// `shadow_sampling::spot_shadow_tile` reads them.
+const POINT_LIGHT_FLAGS_SHADOW_TILE_SHIFT: u32                      = 8u;
 
 struct DirectionalCascade {
     clip_from_world: mat4x4<f32>,
@@ -83,7 +86,6 @@ struct Lights {
     cluster_factors: vec4<f32>,
     n_directional_lights: u32,
     material_response_light_mask: u32,
-    spot_light_shadowmap_offset: i32,
     ambient_light_flags: u32,
     n_rect_lights: u32,
     rect_lights: array<RectLight, u32(constants::MAX_RECT_LIGHTS)>,
