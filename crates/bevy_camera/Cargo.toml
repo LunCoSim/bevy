@@ -21,6 +21,7 @@ bevy_reflect = { version = "0.20.0", features = [
 ] }
 bevy_ecs = { version = "0.20.0" }
 bevy_transform = { version = "0.20.0" }
+bevy_tasks = { version = "0.20.0" }
 bevy_derive = { version = "0.20.0" }
 bevy_utils = { version = "0.20.0" }
 bevy_color = { version = "0.20.0", features = [

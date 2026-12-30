@@ -27,6 +27,8 @@
 //! so users only need to explicitly add it if they wish to override
 //! the default value of [`Visibility::Inherited`].
 
+#[doc(hidden)]
+pub mod culling;
 mod range;
 mod render_layers;
 
@@ -38,6 +40,9 @@ use bevy_ecs::world::DeferredWorld;
 use bevy_mesh::skinning::{
     entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
+use bevy_shape::ViewFrustum;
+use bevy_utils::Parallel;
+use culling::{CullingBounds, CullingFaces, CullingObject, CullingTable, Near, Planes};
 use derive_more::derive::{Deref, DerefMut};
 pub use range::*;
 pub use render_layers::*;
@@ -48,7 +53,7 @@ use bevy_asset::{AssetEventSystems, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
-use bevy_utils::{Parallel, TypeIdHashMap};
+use bevy_utils::TypeIdHashMap;
 use smallvec::SmallVec;
 
 use crate::{
@@ -238,6 +243,11 @@ pub struct ViewVisibility(
     /// Finally, we can look for entities that were previously visible but are no longer visible
     /// and set their current state to hidden, ensuring that we have only triggered change detection
     /// when necessary.
+    ///
+    /// Most entities stay in the view of a camera for many frames. A third bit says that a camera
+    /// sees the entity, and [`check_visibility_cpu_culling`] writes it only when that changes. The
+    /// fourth bit is set in every value that system has seen. A value written by anyone else lacks
+    /// it, so the next frame asks the system for the third bit again.
     u8,
 );
 
@@ -256,21 +266,40 @@ impl ViewVisibility {
     /// Otherwise, returns `false`.
     #[inline]
     pub fn get(self) -> bool {
-        self.0 & 1 != 0
+        self.0 & (Self::CURRENT | Self::IN_CAMERA) != 0
     }
+
+    const CURRENT: u8 = 1;
+    const PREVIOUS: u8 = 1 << 1;
+    const IN_CAMERA: u8 = 1 << 2;
+    const KNOWN: u8 = 1 << 3;
 
     /// Returns `true` if this entity was visible in the previous frame but is now hidden.
     #[inline]
     fn was_visible_now_hidden(self) -> bool {
-        // The first bit is false (current), and the second bit is true (previous).
-        (self.0 & 0b11) == 0b10
+        !self.get() && self.0 & Self::PREVIOUS != 0
     }
 
     #[inline]
     fn update(&mut self) {
-        // Copy the first bit (current) to the second bit position (previous)
-        // and clear the first bit (current).
-        self.0 = (self.0 & 1) << 1;
+        // Keep in the second bit (previous) whether it was visible, and clear
+        // the first bit (current).
+        let previous = if self.get() { Self::PREVIOUS } else { 0 };
+        self.0 = (self.0 & (Self::IN_CAMERA | Self::KNOWN)) | previous;
+    }
+}
+
+/// Records whether a camera sees the entity. Triggers change detection only for
+/// an entity that was hidden.
+fn set_in_camera(visibility: &mut Mut<ViewVisibility>, seen: bool) {
+    let old = visibility.0;
+    let new = (old & !ViewVisibility::IN_CAMERA)
+        | ViewVisibility::KNOWN
+        | if seen { ViewVisibility::IN_CAMERA } else { 0 };
+    if seen && !visibility.get() && old & ViewVisibility::PREVIOUS == 0 {
+        visibility.0 = new;
+    } else {
+        visibility.bypass_change_detection().0 = new;
     }
 }
 
@@ -292,8 +321,8 @@ impl<'a> SetViewVisibility for Mut<'a, ViewVisibility> {
     fn set_visible(&mut self) {
         // Only update if it's not already visible.
         // This is important because `set_visible` may be called multiple times per frame.
-        if self.0 & 1 == 0 {
-            if self.0 & 2 != 0 {
+        if self.0 & ViewVisibility::CURRENT == 0 {
+            if self.0 & (ViewVisibility::PREVIOUS | ViewVisibility::IN_CAMERA) != 0 {
                 // If it was already visible last frame, we don't want to trigger change detection
                 // because it's still visible this frame.
                 self.bypass_change_detection().0 |= 1;
@@ -501,6 +530,8 @@ impl Plugin for VisibilityPlugin {
             .register_required_components::<Mesh3d, VisibilityClass>()
             .register_required_components::<Mesh2d, Visibility>()
             .register_required_components::<Mesh2d, VisibilityClass>()
+            .init_resource::<CameraCullingTable>()
+            .init_resource::<WrittenViewVisibility>()
             .configure_sets(
                 PostUpdate,
                 (UpdateFrusta, VisibilityPropagate)
@@ -528,6 +559,9 @@ impl Plugin for VisibilityPlugin {
                         .in_set(CalculateBounds),
                     (visibility_propagate_system, reset_view_visibility)
                         .in_set(VisibilityPropagate),
+                    update_camera_culling_table
+                        .in_set(CheckVisibility)
+                        .before(check_visibility_cpu_culling),
                     (check_visibility_cpu_culling, check_visibility_gpu_culling)
                         .in_set(CheckVisibility),
                     mark_newly_hidden_entities_invisible.in_set(MarkNewlyHiddenEntitiesInvisible),
@@ -730,79 +764,92 @@ fn propagate_recursive(
 
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
-fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
+#[doc(hidden)]
+pub fn reset_view_visibility(
+    mut reset_query: Query<(Entity, &mut ViewVisibility), Without<NoCpuCulling>>,
+    mut written: ResMut<WrittenViewVisibility>,
+    mut queues: Local<Parallel<Vec<Entity>>>,
+) {
+    let reset = |written: &mut Vec<Entity>,
+                 (entity, mut view_visibility): (Entity, Mut<ViewVisibility>)| {
+        if view_visibility.0 & ViewVisibility::KNOWN == 0 {
+            written.push(entity);
+        }
         view_visibility.bypass_change_detection().update();
-    });
+    };
+    written.0.clear();
+    if reset_query.iter().len() < VISIBILITY_FLAGS_PER_TASK {
+        reset_query
+            .iter_mut()
+            .for_each(|item| reset(&mut written.0, item));
+    } else {
+        reset_query.par_iter_mut().for_each_init(
+            || queues.borrow_local_mut(),
+            |queue, item| reset(queue, item),
+        );
+        queues.drain_into(&mut written.0);
+    }
 }
 
-/// System updating the visibility of entities, other than those that have opted
-/// out of CPU culling, each frame.
-///
-/// The system is part of the [`VisibilitySystems::CheckVisibility`] set. Each
-/// frame, it updates the [`ViewVisibility`] of all entities, and for each view
-/// also compute the [`VisibleEntities`] for that view.
-///
-/// To ensure that an entity is checked for visibility, make sure that it has a
-/// [`VisibilityClass`] component and that that component is nonempty.
-pub fn check_visibility_cpu_culling(
-    mut thread_queues: Local<Parallel<(TypeIdHashMap<Vec<Entity>>, Vec<Entity>)>>,
-    mut cache: Local<EntityHashMap<CpuVisibilityView>>,
-    mut dirty: Local<Vec<Entity>>,
-    mut decisions: Local<Vec<(Entity, Option<SmallVec<[TypeId; 1]>>)>>,
-    mut scratch: Local<Vec<Entity>>,
-    mut view_query: Query<(
-        Entity,
-        &mut VisibleEntities,
-        &Frustum,
-        Option<&RenderLayers>,
-        &Camera,
-        Has<NoCpuCulling>,
-    )>,
-    mut candidates: ParamSet<(
-        Query<
-            Entity,
-            (
-                With<InheritedVisibility>,
-                With<ViewVisibility>,
-                With<GlobalTransform>,
-                Or<(
-                    Changed<InheritedVisibility>,
-                    Added<ViewVisibility>,
-                    Changed<VisibilityClass>,
-                    Changed<RenderLayers>,
-                    Changed<Aabb>,
-                    Changed<Sphere>,
-                    Changed<GlobalTransform>,
-                    Added<NoFrustumCulling>,
-                    Added<NoCpuCulling>,
-                    With<VisibilityRange>,
-                )>,
-            ),
-        >,
-        Query<
-            (
-                Entity,
-                &InheritedVisibility,
-                &mut ViewVisibility,
-                Option<&VisibilityClass>,
-                Option<&RenderLayers>,
-                Option<&Aabb>,
-                Option<&Sphere>,
-                &GlobalTransform,
-                Has<NoFrustumCulling>,
-                Has<VisibilityRange>,
-            ),
+/// The entities whose [`ViewVisibility`] was written by others than
+/// [`check_visibility_cpu_culling`], and so may not tell what a camera sees.
+#[doc(hidden)]
+#[derive(Resource, Default)]
+pub struct WrittenViewVisibility(Vec<Entity>);
+
+/// Fewer flags than this are written faster by one thread than handed out to
+/// several.
+const VISIBILITY_FLAGS_PER_TASK: usize = 16384;
+
+/// The objects that [`check_visibility_cpu_culling`] tests, with their
+/// [`VisibilityClass`].
+#[doc(hidden)]
+#[derive(Resource, Default)]
+pub struct CameraCullingTable(CullingTable<SmallVec<[TypeId; 1]>>);
+
+type CameraCullingInputs = (
+    Entity,
+    &'static InheritedVisibility,
+    Option<&'static VisibilityClass>,
+    Option<&'static RenderLayers>,
+    Option<&'static Aabb>,
+    Option<&'static Sphere>,
+    &'static GlobalTransform,
+    Has<NoFrustumCulling>,
+    Has<VisibilityRange>,
+);
+
+/// Brings the [`CameraCullingTable`] up to date with the objects that changed.
+#[doc(hidden)]
+pub fn update_camera_culling_table(
+    mut table: ResMut<CameraCullingTable>,
+    objects: Query<CameraCullingInputs, (With<ViewVisibility>, Without<NoCpuCulling>)>,
+    changed: Query<
+        CameraCullingInputs,
+        (
+            With<ViewVisibility>,
             Without<NoCpuCulling>,
-        >,
-    )>,
-    disabled: Query<
+            Or<(
+                Changed<InheritedVisibility>,
+                Added<ViewVisibility>,
+                Changed<VisibilityClass>,
+                Changed<RenderLayers>,
+                Changed<Aabb>,
+                Changed<Sphere>,
+                Changed<GlobalTransform>,
+                Added<NoFrustumCulling>,
+                With<VisibilityRange>,
+            )>,
+        ),
+    >,
+    left: Query<
         Entity,
         (
             With<InheritedVisibility>,
-            With<ViewVisibility>,
-            With<GlobalTransform>,
-            Added<bevy_ecs::entity_disabling::Disabled>,
+            Or<(
+                Added<NoCpuCulling>,
+                Added<bevy_ecs::entity_disabling::Disabled>,
+            )>,
             Allow<bevy_ecs::entity_disabling::Disabled>,
         ),
     >,
@@ -831,263 +878,228 @@ pub fn check_visibility_cpu_culling(
         RemovedComponents<VisibilityRange>,
         RemovedComponents<bevy_ecs::entity_disabling::Disabled>,
     ),
-    visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
-    let visible_entity_ranges = visible_entity_ranges.as_deref();
-    // Optional-component removals and disabling transitions can change eligibility
-    // without a Changed tick on the culling inputs.
-    dirty.clear();
-    dirty.extend(
-        removed_inherited
-            .read()
-            .chain(removed_view_visibility.read())
-            .chain(removed_class.read())
-            .chain(removed_layers.read())
-            .chain(removed_aabb.read())
-            .chain(removed_sphere.read())
-            .chain(removed_transform.read())
-            .chain(removed_no_frustum.read())
-            .chain(removed_no_cpu.read())
-            .chain(removed_range.read())
-            .chain(removed_disabled.read())
-            .chain(disabled.iter()),
-    );
-    let mut collected = false;
-    cache.retain(|view, _| view_query.get(*view).is_ok());
-
-    for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
-        &mut view_query
-    {
-        if !camera.is_active {
-            cache.remove(&view);
-            continue;
-        }
-        let view_mask = maybe_view_mask.unwrap_or_default();
-        let stable = !visible_entities.is_changed()
-            && cache.get(&view).is_some_and(|old| {
-                old.frustum.0 == frustum.0
-                    && old.layers == *view_mask
-                    && old.no_cpu_culling == no_cpu_culling_camera
-            });
-        if stable && !collected {
-            dirty.extend(candidates.p0().iter());
-            dirty.sort_unstable();
-            dirty.dedup();
-            collected = true;
-        }
-        let mut visible_aabb_query = candidates.p1();
-        // The sparse path uses random ECS lookups rather than parallel archetype
-        // iteration. For a broadly changed inventory keep the native bulk pass.
-        if stable && dirty.len() <= visible_aabb_query.iter().len() / 4 {
-            let old = cache.get_mut(&view).unwrap();
-            if !dirty.is_empty() {
-                decisions.clear();
-                for &entity in dirty.iter() {
-                    let result = visible_aabb_query.get_mut(entity).ok().and_then(
-                        |(
-                            _,
-                            inherited,
-                            _,
-                            class,
-                            layers,
-                            aabb,
-                            sphere,
-                            transform,
-                            no_frustum,
-                            range,
-                        )| {
-                            camera_candidate_visible(
-                                entity,
-                                inherited,
-                                layers,
-                                aabb,
-                                sphere,
-                                transform,
-                                no_frustum,
-                                range,
-                                view,
-                                view_mask,
-                                frustum,
-                                no_cpu_culling_camera,
-                                visible_entity_ranges,
-                            )
-                            .then(|| class.map_or_else(SmallVec::new, |class| class.0.clone()))
-                        },
-                    );
-                    decisions.push((entity, result));
-                }
-                reconcile_sorted_visibility(
-                    &mut old.union,
-                    &decisions,
-                    |classes| usize::from(classes.is_some()),
-                    &mut scratch,
-                );
-                // Register newly visible classes, then reconcile existing and new
-                // class lists against exactly the same candidate decisions.
-                for (_, classes) in decisions.iter() {
-                    if let Some(classes) = classes {
-                        for class in classes {
-                            visible_entities.entities.entry(*class).or_default();
-                        }
+    let set = |table: &mut CullingTable<SmallVec<[TypeId; 1]>>,
+               (entity, inherited, class, layers, aabb, sphere, transform, no_frustum, range): (
+        Entity,
+        &InheritedVisibility,
+        Option<&VisibilityClass>,
+        Option<&RenderLayers>,
+        Option<&Aabb>,
+        Option<&Sphere>,
+        &GlobalTransform,
+        bool,
+        bool,
+    )| {
+        // Only a box or a sphere in the world can leave a frustum.
+        let sphere = sphere.filter(|_| aabb.is_none());
+        let class = class.map_or(&[][..], |class| &class.0[..]);
+        table.set(
+            entity,
+            |old| {
+                old.has_same_flags(inherited, layers, range, no_frustum)
+                    && old.sphere.as_ref() == sphere
+                    && old.data[..] == *class
+                    && match (&old.bounds, aabb) {
+                        (Some(old), Some(aabb)) => old.is_of(aabb, transform),
+                        (old, new) => old.is_none() && new.is_none(),
                     }
-                }
-                for (class, entities) in &mut visible_entities.entities {
-                    reconcile_sorted_visibility(
-                        entities,
-                        &decisions,
-                        |classes| {
-                            classes.as_ref().map_or(0, |classes| {
-                                classes.iter().filter(|id| *id == class).count()
-                            })
-                        },
-                        &mut scratch,
-                    );
-                }
-            }
-            // ViewVisibility is a per-frame union, not a retained per-view flag.
-            let mut iter = visible_aabb_query.iter_many_mut(old.union.iter()).matched();
-            while let Some((_, _, mut visibility, ..)) = iter.fetch_next() {
-                visibility.set_visible();
-            }
-            continue;
-        }
-
-        visible_aabb_query.par_iter_mut().for_each_init(
-            || thread_queues.borrow_local_mut(),
-            |queue,
-             (
-                entity,
-                inherited,
-                mut visibility,
-                class,
-                layers,
-                aabb,
-                sphere,
-                transform,
-                no_frustum,
-                range,
-            )| {
-                if !camera_candidate_visible(
+            },
+            || {
+                CullingObject::new(
                     entity,
                     inherited,
                     layers,
-                    aabb,
-                    sphere,
-                    transform,
-                    no_frustum,
+                    aabb.map(|aabb| CullingBounds::new(aabb, transform)),
+                    sphere.copied(),
                     range,
-                    view,
-                    view_mask,
-                    frustum,
-                    no_cpu_culling_camera,
-                    visible_entity_ranges,
-                ) {
-                    return;
-                }
-                visibility.set_visible();
-                queue.1.push(entity);
-                // Visible gizmos may have no visibility class.
-                if let Some(class) = class {
-                    for class in class.iter() {
-                        queue.0.entry(*class).or_default().push(entity);
-                    }
-                }
+                    no_frustum,
+                    SmallVec::from_slice(class),
+                )
             },
         );
-        let old = cache.entry(view).or_default();
+    };
+    let table = &mut table.0;
+    table.begin();
+    changed.iter().for_each(|inputs| set(table, inputs));
+    // The removal of an optional component and a disabled entity leave no
+    // change on the inputs that remain.
+    for entity in removed_inherited
+        .read()
+        .chain(removed_view_visibility.read())
+        .chain(removed_class.read())
+        .chain(removed_layers.read())
+        .chain(removed_aabb.read())
+        .chain(removed_sphere.read())
+        .chain(removed_transform.read())
+        .chain(removed_no_frustum.read())
+        .chain(removed_no_cpu.read())
+        .chain(removed_range.read())
+        .chain(removed_disabled.read())
+        .chain(left.iter())
+    {
+        match objects.get(entity) {
+            Ok(inputs) => set(table, inputs),
+            Err(_) => table.remove(entity),
+        }
+    }
+    table.finish();
+}
+
+/// System updating the visibility of entities, other than those that have opted
+/// out of CPU culling, each frame.
+///
+/// The system is part of the [`VisibilitySystems::CheckVisibility`] set. Each
+/// frame, it updates the [`ViewVisibility`] of all entities, and for each view
+/// also compute the [`VisibleEntities`] for that view.
+///
+/// To ensure that an entity is checked for visibility, make sure that it has a
+/// [`VisibilityClass`] component and that that component is nonempty.
+pub fn check_visibility_cpu_culling(
+    table: Res<CameraCullingTable>,
+    written: Res<WrittenViewVisibility>,
+    mut views: Local<EntityHashMap<CpuVisibilityView>>,
+    (mut seen, mut last_seen): (Local<Vec<bool>>, Local<Vec<bool>>),
+    mut view_query: Query<(
+        Entity,
+        &mut VisibleEntities,
+        &Frustum,
+        Option<&RenderLayers>,
+        &Camera,
+        Has<NoCpuCulling>,
+    )>,
+    mut visibility: Query<&mut ViewVisibility>,
+    ranges: Option<Res<VisibleEntityRanges>>,
+) {
+    let table = &table.0;
+    let ranges = ranges.as_deref();
+    views.retain(|view, _| view_query.contains(*view));
+    core::mem::swap(&mut *seen, &mut *last_seen);
+    seen.clear();
+    seen.resize(table.objects().len(), false);
+
+    for (view, mut visible_entities, frustum, layers, camera, no_cpu_culling_camera) in
+        &mut view_query
+    {
+        if !camera.is_active {
+            views.remove(&view);
+            continue;
+        }
+        let layers = layers.unwrap_or_default();
+        let old = views.entry(view).or_default();
+        let rests = old.frustum.0 == frustum.0
+            && old.layers == *layers
+            && old.no_cpu_culling == no_cpu_culling_camera;
+        let planes = if no_cpu_culling_camera {
+            Planes::new(core::iter::empty())
+        } else {
+            Planes::of_frustum(frustum, &CAMERA_PLANES)
+        };
+        let difference = old.faces.update(
+            table,
+            rests,
+            CAMERA_TESTS_PER_TASK,
+            |whereabouts| Near::of_faces(core::iter::once(planes.hold(whereabouts))),
+            |object, near| camera_faces(object, near, view, layers, frustum, ranges),
+        );
         old.frustum = *frustum;
-        old.layers.clone_from(view_mask);
+        old.layers.clone_from(layers);
         old.no_cpu_culling = no_cpu_culling_camera;
-        old.union.clear();
-        visible_entities.clear_all();
-        for (classes, union) in thread_queues.iter_mut() {
-            old.union.append(union);
-            for (class, entities) in classes {
-                visible_entities.get_mut(*class).append(entities);
+
+        if difference != 0 || table.data_changed() || visible_entities.is_changed() {
+            visible_entities.clear_all();
+            // Neighbors mostly have the same class, so look it up once for them.
+            let mut run: Vec<Entity> = Vec::new();
+            let mut run_class = None;
+            for object in old.faces.select(table, 1) {
+                // Visible gizmos may have no visibility class.
+                for class in &object.data {
+                    if run_class != Some(*class) {
+                        if let Some(run_class) = run_class {
+                            visible_entities.get_mut(run_class).append(&mut run);
+                        }
+                        run_class = Some(*class);
+                    }
+                    run.push(object.entity);
+                }
+            }
+            if let Some(run_class) = run_class {
+                visible_entities.get_mut(run_class).append(&mut run);
             }
         }
-        old.union.sort_unstable();
-        for entities in visible_entities.entities.values_mut() {
-            entities.sort_unstable();
+        for (seen, faces) in seen.iter_mut().zip(old.faces.faces()) {
+            *seen |= *faces != 0;
         }
+    }
+
+    // An entity keeps the mark of the cameras until the union of their views
+    // changes for it.
+    let mut set = |entity, seen| {
+        if let Ok(mut visibility) = visibility.get_mut(entity) {
+            set_in_camera(&mut visibility, seen);
+        }
+    };
+    if table.moved_slots() || last_seen.len() != seen.len() {
+        for (object, seen) in table.objects().iter().zip(&*seen) {
+            set(object.entity, *seen);
+        }
+    } else {
+        for ((object, seen), last_seen) in table.objects().iter().zip(&*seen).zip(&*last_seen) {
+            if seen != last_seen {
+                set(object.entity, *seen);
+            }
+        }
+    }
+    for &entity in written.0.iter().chain(table.left()) {
+        set(entity, table.slot(entity).is_some_and(|slot| seen[slot]));
     }
 }
 
-/// Retained exact per-camera culling state. The public visibility component
-/// remains the native owner of the class-specific sorted output lists.
+/// How many tests of a camera are worth a task of their own.
+const CAMERA_TESTS_PER_TASK: usize = 8192;
+
+/// The planes of a frustum that hide objects from a camera: all but the far one.
+const CAMERA_PLANES: [usize; 5] = [0, 1, 2, 3, ViewFrustum::NEAR_PLANE_IDX];
+
+/// What a camera saw, and the inputs it depends on besides the objects.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct CpuVisibilityView {
     frustum: Frustum,
     layers: RenderLayers,
     no_cpu_culling: bool,
-    union: Vec<Entity>,
+    faces: CullingFaces,
 }
 
 #[inline]
-fn camera_candidate_visible(
-    entity: Entity,
-    inherited: &InheritedVisibility,
-    layers: Option<&RenderLayers>,
-    aabb: Option<&Aabb>,
-    sphere: Option<&Sphere>,
-    transform: &GlobalTransform,
-    no_frustum: bool,
-    range: bool,
+fn camera_faces<T>(
+    object: &CullingObject<T>,
+    near: Near,
     view: Entity,
-    view_mask: &RenderLayers,
+    layers: &RenderLayers,
     frustum: &Frustum,
-    no_cpu_culling_camera: bool,
     ranges: Option<&VisibleEntityRanges>,
-) -> bool {
-    if !inherited.get() || !view_mask.intersects(layers.unwrap_or_default()) {
-        return false;
+) -> u8 {
+    if !object.inherited || !layers.intersects(&object.layers) {
+        return 0;
     }
-    if range && ranges.is_some_and(|ranges| !ranges.entity_is_in_range_of_view(entity, view)) {
-        return false;
+    if object.has_range
+        && ranges.is_some_and(|ranges| !ranges.entity_is_in_range_of_view(object.entity, view))
+    {
+        return 0;
     }
-    if !no_frustum && !no_cpu_culling_camera {
-        if let Some(aabb) = aabb {
-            let world_from_local = transform.affine();
-            let sphere = Sphere {
-                center: world_from_local.transform_point3a(aabb.center),
-                radius: transform.radius_vec3a(aabb.half_extents),
-            };
-            return frustum.intersects_sphere(&sphere, false)
-                && frustum.intersects_obb(aabb, &world_from_local, true, false);
-        } else if let Some(sphere) = sphere {
-            return frustum.intersects_sphere(sphere, false);
+    near.decide(0, || {
+        if object.no_frustum {
+            true
+        } else if let Some(bounds) = &object.bounds {
+            frustum.intersects_sphere(&bounds.sphere, false)
+                && frustum.intersects_obb(&bounds.aabb, &bounds.world_from_local, true, false)
+        } else if let Some(sphere) = &object.sphere {
+            frustum.intersects_sphere(sphere, false)
+        } else {
+            true
         }
-    }
-    true
-}
-
-/// Merge sorted, unique candidate decisions into the native sorted visibility
-/// list. Unmentioned candidates retain their membership. Scratch storage is
-/// swapped with the output, so repeated updates reuse both allocations.
-#[doc(hidden)]
-pub fn reconcile_sorted_visibility<T>(
-    entities: &mut Vec<Entity>,
-    decisions: &[(Entity, T)],
-    mut selected: impl FnMut(&T) -> usize,
-    scratch: &mut Vec<Entity>,
-) {
-    if decisions.is_empty() {
-        return;
-    }
-    scratch.clear();
-    let mut previous = entities.iter().copied().peekable();
-    for (entity, value) in decisions {
-        while previous.peek().is_some_and(|old| old < entity) {
-            scratch.push(previous.next().unwrap());
-        }
-        while previous.peek() == Some(entity) {
-            previous.next();
-        }
-        scratch.extend(core::iter::repeat_n(*entity, selected(value)));
-    }
-    scratch.extend(previous);
-    core::mem::swap(entities, scratch);
+    })
 }
 
 /// Updates the visibility of entities marked with [`NoCpuCulling`].
@@ -1123,13 +1135,16 @@ pub fn check_visibility_gpu_culling(
 fn mark_newly_hidden_entities_invisible(
     mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
 ) {
-    view_visibilities
-        .par_iter_mut()
-        .for_each(|mut view_visibility| {
-            if view_visibility.as_ref().was_visible_now_hidden() {
-                *view_visibility = ViewVisibility::HIDDEN;
-            }
-        });
+    let hide = |mut view_visibility: Mut<ViewVisibility>| {
+        if view_visibility.as_ref().was_visible_now_hidden() {
+            view_visibility.0 = ViewVisibility::KNOWN;
+        }
+    };
+    if view_visibilities.iter().len() < VISIBILITY_FLAGS_PER_TASK {
+        view_visibilities.iter_mut().for_each(hide);
+    } else {
+        view_visibilities.par_iter_mut().for_each(hide);
+    }
 }
 
 /// A generic component add hook that automatically adds the appropriate
@@ -1523,6 +1538,86 @@ mod test {
         let entity_clone_visibility_class =
             world.entity(entity_clone).get::<VisibilityClass>().unwrap();
         assert_eq!(entity_clone_visibility_class.len(), 1);
+    }
+
+    /// The mark of the cameras stays until their view of an entity changes, and
+    /// only a real change of visibility counts as a change of the component.
+    #[test]
+    fn a_camera_marks_an_entity_until_it_leaves_the_view() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy_asset::AssetPlugin::default(),
+            bevy_mesh::MeshPlugin,
+            bevy_transform::TransformPlugin,
+            VisibilityPlugin,
+        ));
+
+        #[derive(Resource, Default)]
+        struct Changes(Vec<Entity>);
+        #[derive(Resource, Default)]
+        struct MarkedByOthers(bool);
+        app.init_resource::<Changes>()
+            .init_resource::<MarkedByOthers>()
+            .add_systems(
+                PostUpdate,
+                (
+                    (|mut query: Query<&mut ViewVisibility>, mark: Res<MarkedByOthers>| {
+                        if mark.0 {
+                            query.iter_mut().for_each(|mut mark| mark.set_visible());
+                        }
+                    })
+                    .in_set(VisibilitySystems::CheckVisibility),
+                    (|query: Query<Entity, Changed<ViewVisibility>>,
+                      mut changes: ResMut<Changes>| {
+                        changes.0 = query.iter().collect();
+                    })
+                    .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
+                ),
+            );
+        app.world_mut().spawn((
+            Camera::default(),
+            Frustum::default(),
+            VisibleEntities::default(),
+        ));
+        let entity = app
+            .world_mut()
+            .spawn((Visibility::Visible, GlobalTransform::IDENTITY))
+            .id();
+        let mut step = |edit: fn(&mut EntityWorldMut), others: bool| {
+            app.world_mut().resource_mut::<MarkedByOthers>().0 = others;
+            edit(&mut app.world_mut().entity_mut(entity));
+            app.update();
+            let visible = app.world().get::<ViewVisibility>(entity).unwrap().get();
+            let changed = app.world().resource::<Changes>().0.contains(&entity);
+            (visible, usize::from(changed))
+        };
+        fn nothing(_: &mut EntityWorldMut) {}
+        fn hide(entity: &mut EntityWorldMut) {
+            entity.insert(RenderLayers::layer(1));
+        }
+        fn show(entity: &mut EntityWorldMut) {
+            entity.remove::<RenderLayers>();
+        }
+        fn overwrite(entity: &mut EntityWorldMut) {
+            entity.insert(ViewVisibility::HIDDEN);
+        }
+
+        assert_eq!(step(nothing, false), (true, 1), "appears");
+        assert_eq!(step(nothing, false), (true, 0), "stays");
+        assert_eq!(step(hide, false), (false, 1), "leaves");
+        assert_eq!(step(nothing, false), (false, 0), "stays away");
+        assert_eq!(step(show, false), (true, 1), "returns");
+        assert_eq!(step(hide, true), (true, 0), "leaves, but others see it");
+        assert_eq!(step(nothing, true), (true, 0), "others still see it");
+        assert_eq!(step(nothing, false), (false, 1), "nobody sees it");
+        assert_eq!(step(show, false), (true, 1), "returns again");
+        assert_eq!(
+            step(overwrite, false),
+            (true, 1),
+            "someone overwrote the mark"
+        );
+        assert_eq!(step(nothing, false), (true, 0), "the mark is back");
     }
 
     #[test]

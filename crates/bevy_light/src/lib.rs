@@ -23,12 +23,12 @@ use bevy_ecs::{
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
-use bevy_math::{DMat4, DVec2, DVec4, UVec2, Vec3A};
+use bevy_math::{DMat4, DVec2, DVec4, UVec2, Vec3A, Vec4};
 use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
+use bevy_shape::ViewFrustum;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
-use bevy_utils::Parallel;
-use core::{any::TypeId, cell::OnceCell};
+use core::any::TypeId;
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -37,7 +37,12 @@ pub use cluster::ClusteredDecal;
 mod ambient_light;
 use alloc::sync::Arc;
 pub use ambient_light::{AmbientLight, GlobalAmbientLight};
-use bevy_camera::visibility::{reconcile_sorted_visibility, SetViewVisibility};
+use bevy_camera::visibility::{
+    culling::{
+        planes_between, CullingBounds, CullingFaces, CullingObject, CullingTable, Near, Planes,
+    },
+    SetViewVisibility,
+};
 
 mod probe;
 pub use probe::{
@@ -172,6 +177,7 @@ impl Plugin for LightPlugin {
         app.init_resource::<GlobalAmbientLight>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
+            .init_resource::<ShadowCasterTable>()
             .init_resource::<DirectionalShadowCasterPublication>()
             .init_resource::<LocalShadowCasterPublication>()
             .init_asset::<ScatteringMedium>()
@@ -221,6 +227,11 @@ impl Plugin for LightPlugin {
                         .in_set(SimulationLightSystems::UpdateLightFrusta)
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
+                    update_shadow_caster_table
+                        .before(SimulationLightSystems::CheckLightVisibility)
+                        .after(VisibilitySystems::CalculateBounds)
+                        .after(VisibilitySystems::CheckVisibility)
+                        .after(TransformSystems::Propagate),
                     publish_shadow_caster_visibility
                         .in_set(SimulationLightSystems::CheckLightVisibility)
                         .after(check_dir_light_mesh_visibility)
@@ -387,6 +398,170 @@ pub enum SimulationLightSystems {
     CheckLightVisibility,
 }
 
+/// The meshes that cast shadows and are not marked with [`NoCpuCulling`].
+#[doc(hidden)]
+#[derive(Resource, Default)]
+pub struct ShadowCasterTable(CullingTable<Option<ShadowCasterBounds>>);
+
+type ShadowCaster = CullingObject<Option<ShadowCasterBounds>>;
+
+type ShadowCasterInputs = (
+    Entity,
+    &'static InheritedVisibility,
+    Option<&'static RenderLayers>,
+    Option<&'static Aabb>,
+    Option<&'static GlobalTransform>,
+    Has<VisibilityRange>,
+    Has<NoFrustumCulling>,
+);
+
+type IsShadowCaster = (
+    With<Mesh3d>,
+    With<ViewVisibility>,
+    Without<NotShadowCaster>,
+    Without<DirectionalLight>,
+    Without<NoCpuCulling>,
+);
+
+/// Brings the [`ShadowCasterTable`] up to date with the meshes that changed.
+#[doc(hidden)]
+pub fn update_shadow_caster_table(
+    mut table: ResMut<ShadowCasterTable>,
+    casters: Query<ShadowCasterInputs, IsShadowCaster>,
+    changed: Query<
+        ShadowCasterInputs,
+        (
+            IsShadowCaster,
+            Or<(
+                Added<Mesh3d>,
+                Changed<InheritedVisibility>,
+                Changed<RenderLayers>,
+                Added<ViewVisibility>,
+                Changed<Aabb>,
+                Changed<GlobalTransform>,
+                Added<NoFrustumCulling>,
+                With<VisibilityRange>,
+            )>,
+        ),
+    >,
+    left: Query<
+        Entity,
+        (
+            With<Mesh3d>,
+            Or<(
+                Added<NotShadowCaster>,
+                Added<DirectionalLight>,
+                Added<NoCpuCulling>,
+                Added<bevy_ecs::entity_disabling::Disabled>,
+            )>,
+            Allow<bevy_ecs::entity_disabling::Disabled>,
+        ),
+    >,
+    (
+        mut removed_mesh,
+        mut removed_inherited,
+        mut removed_layers,
+        mut removed_aabb,
+        mut removed_transform,
+        mut removed_not_caster,
+        mut removed_light,
+        mut removed_no_cpu,
+        mut removed_no_frustum,
+        mut removed_range,
+        mut removed_visibility,
+        mut removed_disabled,
+    ): (
+        RemovedComponents<Mesh3d>,
+        RemovedComponents<InheritedVisibility>,
+        RemovedComponents<RenderLayers>,
+        RemovedComponents<Aabb>,
+        RemovedComponents<GlobalTransform>,
+        RemovedComponents<NotShadowCaster>,
+        RemovedComponents<DirectionalLight>,
+        RemovedComponents<NoCpuCulling>,
+        RemovedComponents<NoFrustumCulling>,
+        RemovedComponents<VisibilityRange>,
+        RemovedComponents<ViewVisibility>,
+        RemovedComponents<bevy_ecs::entity_disabling::Disabled>,
+    ),
+) {
+    let set = |table: &mut CullingTable<Option<ShadowCasterBounds>>,
+               (entity, inherited, layers, aabb, transform, range, no_frustum): (
+        Entity,
+        &InheritedVisibility,
+        Option<&RenderLayers>,
+        Option<&Aabb>,
+        Option<&GlobalTransform>,
+        bool,
+        bool,
+    )| {
+        let bounds = aabb.zip(transform);
+        table.set(
+            entity,
+            |old| {
+                old.has_same_flags(inherited, layers, range, no_frustum)
+                    && match (&old.bounds, bounds) {
+                        (Some(old), Some((aabb, transform))) => old.is_of(aabb, transform),
+                        (old, new) => old.is_none() && new.is_none(),
+                    }
+            },
+            || {
+                CullingObject::new(
+                    entity,
+                    inherited,
+                    layers,
+                    bounds.map(|(aabb, transform)| CullingBounds::new(aabb, transform)),
+                    None,
+                    range,
+                    no_frustum,
+                    bounds.and_then(|(aabb, transform)| ShadowCasterBounds::new(aabb, transform)),
+                )
+            },
+        );
+    };
+    let table = &mut table.0;
+    table.begin();
+    changed.iter().for_each(|inputs| set(table, inputs));
+    // The removal of an optional component and a mesh that stopped casting
+    // leave no change on the inputs that remain.
+    for entity in removed_mesh
+        .read()
+        .chain(removed_inherited.read())
+        .chain(removed_layers.read())
+        .chain(removed_aabb.read())
+        .chain(removed_transform.read())
+        .chain(removed_not_caster.read())
+        .chain(removed_light.read())
+        .chain(removed_no_cpu.read())
+        .chain(removed_no_frustum.read())
+        .chain(removed_range.read())
+        .chain(removed_visibility.read())
+        .chain(removed_disabled.read())
+        .chain(left.iter())
+    {
+        match casters.get(entity) {
+            Ok(inputs) => set(table, inputs),
+            Err(_) => table.remove(entity),
+        }
+    }
+    table.finish();
+}
+
+/// Makes `list` hold `selected`, and tells whether it held anything else.
+fn replace_members<'a, T: 'a>(
+    list: &mut VisibleMeshEntities,
+    selected: impl Iterator<Item = &'a CullingObject<T>> + Clone,
+) -> bool {
+    let selected = selected.map(|object| object.entity);
+    if list.entities.iter().copied().eq(selected.clone()) {
+        return false;
+    }
+    list.entities.clear();
+    list.entities.extend(selected);
+    list.shrink();
+    true
+}
+
 /// Updates the visibility for [`DirectionalLight`]s so that shadow map
 /// rendering can work.
 ///
@@ -394,6 +569,7 @@ pub enum SimulationLightSystems {
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
     mut published: ResMut<DirectionalShadowCasterPublication>,
+    casters: Res<ShadowCasterTable>,
     mut directional_lights: Query<
         (
             Entity,
@@ -413,104 +589,12 @@ pub fn check_dir_light_mesh_visibility(
         &GlobalTransform,
         Option<&ShadowFilteringMethod>,
     )>,
-    visible_entity_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&GlobalTransform>,
-            Has<VisibilityRange>,
-            Has<NoFrustumCulling>,
-        ),
-        (
-            Without<NotShadowCaster>,
-            Without<DirectionalLight>,
-            Without<NoCpuCulling>,
-            With<Mesh3d>,
-        ),
-    >,
-    changed: Query<
-        Entity,
-        (
-            With<Mesh3d>,
-            With<InheritedVisibility>,
-            Or<(
-                Changed<Mesh3d>,
-                Changed<InheritedVisibility>,
-                Changed<RenderLayers>,
-                Changed<Aabb>,
-                Changed<GlobalTransform>,
-                Added<NotShadowCaster>,
-                Added<DirectionalLight>,
-                Added<NoCpuCulling>,
-                Added<NoFrustumCulling>,
-                With<VisibilityRange>,
-            )>,
-        ),
-    >,
-    disabled: Query<
-        Entity,
-        (
-            With<Mesh3d>,
-            With<InheritedVisibility>,
-            Added<bevy_ecs::entity_disabling::Disabled>,
-            Allow<bevy_ecs::entity_disabling::Disabled>,
-        ),
-    >,
-    (
-        mut removed_mesh,
-        mut removed_inherited,
-        mut removed_layers,
-        mut removed_aabb,
-        mut removed_transform,
-        mut removed_not_caster,
-        mut removed_light,
-        mut removed_no_cpu,
-        mut removed_no_frustum,
-        mut removed_range,
-        mut removed_disabled,
-    ): (
-        RemovedComponents<Mesh3d>,
-        RemovedComponents<InheritedVisibility>,
-        RemovedComponents<RenderLayers>,
-        RemovedComponents<Aabb>,
-        RemovedComponents<GlobalTransform>,
-        RemovedComponents<NotShadowCaster>,
-        RemovedComponents<DirectionalLight>,
-        RemovedComponents<NoCpuCulling>,
-        RemovedComponents<NoFrustumCulling>,
-        RemovedComponents<VisibilityRange>,
-        RemovedComponents<bevy_ecs::entity_disabling::Disabled>,
-    ),
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
-    mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
-    mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     mut cache: Local<EntityHashMap<EntityHashMap<DirectionalVisibilityView>>>,
-    mut dirty: Local<Vec<Entity>>,
-    mut decisions: Local<Vec<(Entity, DirectionalVisibilityDecision)>>,
-    mut scratch: Local<Vec<Entity>>,
 ) {
-    let visible_entity_ranges = visible_entity_ranges.as_deref();
-    dirty.clear();
-    dirty.extend(
-        removed_mesh
-            .read()
-            .chain(removed_inherited.read())
-            .chain(removed_layers.read())
-            .chain(removed_aabb.read())
-            .chain(removed_transform.read())
-            .chain(removed_not_caster.read())
-            .chain(removed_light.read())
-            .chain(removed_no_cpu.read())
-            .chain(removed_no_frustum.read())
-            .chain(removed_range.read())
-            .chain(removed_disabled.read())
-            .chain(disabled.iter()),
-    );
-    let mut collected = false;
-    let mut publication = Vec::new();
-    cache.retain(|light, _| directional_lights.get(*light).is_ok());
+    let casters = &casters.0;
+    let ranges = visible_entity_ranges.as_deref();
+    cache.retain(|light, _| directional_lights.contains(*light));
 
     for (
         light,
@@ -524,7 +608,9 @@ pub fn check_dir_light_mesh_visibility(
     ) in &mut directional_lights
     {
         if !directional_light.shadow_maps_enabled || !light_view_visibility.get() {
-            visible_entities.entities.clear();
+            if !visible_entities.entities.is_empty() {
+                visible_entities.entities.clear();
+            }
             cache.remove(&light);
             continue;
         }
@@ -534,15 +620,13 @@ pub fn check_dir_light_mesh_visibility(
             cached_views.clear();
         }
         cached_views.retain(|view, _| frusta.frusta.contains_key(view));
-        if visible_entities
-            .entities
-            .keys()
-            .any(|view| !frusta.frusta.contains_key(view))
-        {
-            visible_entities
-                .entities
-                .retain(|view, _| frusta.frusta.contains_key(view));
-        }
+        let mut membership_changed = false;
+        let lists_of_views = &mut visible_entities.bypass_change_detection().entities;
+        lists_of_views.retain(|view, _| {
+            let keep = frusta.frusta.contains_key(view);
+            membership_changed |= !keep;
+            keep
+        });
         for (view, view_frusta) in &frusta.frusta {
             let receiver_bounds = camera_views
                 .get(*view)
@@ -597,132 +681,80 @@ pub fn check_dir_light_mesh_visibility(
                     bounds
                 });
 
-            let stable = cached_views.get(view).is_some_and(|old| {
-                old.layers == *view_mask
-                    && old.frusta.len() == view_frusta.len()
-                    && old.frusta.iter().zip(view_frusta).all(|(a, b)| a.0 == b.0)
-                    && old.receiver_bounds == receiver_bounds
-                    && visible_entities
-                        .entities
-                        .get(view)
-                        .is_some_and(|lists| lists.len() == view_frusta.len())
-            });
-            if stable && !collected {
-                dirty.extend(changed.iter());
-                dirty.sort_unstable();
-                dirty.dedup();
-                collected = true;
-            }
-            // For widespread changes the native parallel archetype traversal
-            // costs less than sparse random lookups and merging retained lists.
-            if stable && dirty.len() <= visible_entity_query.iter().len() / 4 {
-                let old = cached_views.get_mut(view).unwrap();
-                if !dirty.is_empty() {
-                    decisions.clear();
-                    for &entity in dirty.iter() {
-                        let mut decision = DirectionalVisibilityDecision::default();
-                        if let Ok((_, inherited, layers, aabb, transform, range, no_frustum)) =
-                            visible_entity_query.get(entity)
-                        {
-                            decision.visible = visit_directional_caster(
-                                entity,
-                                inherited,
-                                layers,
-                                aabb,
-                                transform,
-                                range,
-                                no_frustum,
-                                *view,
-                                view_mask,
-                                view_frusta,
-                                &receiver_bounds,
-                                visible_entity_ranges,
-                                |index| decision.cascades.push(index),
-                            );
-                        }
-                        decisions.push((entity, decision));
-                    }
-                    reconcile_sorted_visibility(
-                        Arc::make_mut(&mut old.union),
-                        &decisions,
-                        |decision| usize::from(decision.visible),
-                        &mut scratch,
-                    );
-                    let lists = visible_entities.entities.get_mut(view).unwrap();
-                    for (index, list) in lists.iter_mut().enumerate() {
-                        reconcile_sorted_visibility(
-                            &mut list.entities,
-                            &decisions,
-                            |decision| usize::from(decision.cascades.contains(&index)),
-                            &mut scratch,
-                        );
-                    }
-                }
-                publication.push(Arc::clone(&old.union));
-                continue;
-            }
-
-            // Native full culling path for changed views and broadly dirty inventories.
-            for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
-            }
-            visible_entity_query.par_iter().for_each_init(
-                || {
-                    let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
-                    (defer_visible_entities_queue.borrow_local_mut(), entities)
-                },
-                |(union, lists),
-                 (entity, inherited, layers, aabb, transform, range, no_frustum)| {
-                    if visit_directional_caster(
-                        entity,
-                        inherited,
-                        layers,
-                        aabb,
-                        transform,
-                        range,
-                        no_frustum,
+            let old = cached_views.entry(*view).or_default();
+            let rests = old.layers == *view_mask
+                && old.frusta.len() == view_frusta.len()
+                && old.frusta.iter().zip(view_frusta).all(|(a, b)| a.0 == b.0)
+                && old.receiver_bounds == receiver_bounds;
+            let planes: SmallVec<[Planes; 4]> = view_frusta
+                .iter()
+                .zip(&receiver_bounds)
+                .map(|(frustum, receiver)| {
+                    let planes = DIRECTIONAL_PLANES
+                        .iter()
+                        .map(|plane| frustum.half_spaces[*plane].normal_d());
+                    Planes::new(planes.chain(receiver.iter().flat_map(receiver_planes)))
+                })
+                .collect();
+            let difference = old.faces.update(
+                casters,
+                rests,
+                DIRECTIONAL_TESTS_PER_TASK,
+                |whereabouts| Near::of_faces(planes.iter().map(|planes| planes.hold(whereabouts))),
+                |caster, near| {
+                    directional_caster_cascades(
+                        caster,
+                        near,
                         *view,
                         view_mask,
                         view_frusta,
                         &receiver_bounds,
-                        visible_entity_ranges,
-                        |index| lists[index].push(entity),
-                    ) {
-                        union.push(entity);
-                    }
+                        ranges,
+                    )
                 },
             );
-            let old = cached_views.entry(*view).or_default();
             old.layers.clone_from(view_mask);
             old.frusta.clear();
             old.frusta.extend_from_slice(view_frusta);
             old.receiver_bounds = receiver_bounds;
-            let union = Arc::make_mut(&mut old.union);
-            union.clear();
-            for thread_union in defer_visible_entities_queue.iter_mut() {
-                union.append(thread_union);
+
+            let lists = lists_of_views.entry(*view).or_default();
+            if lists.len() != view_frusta.len() {
+                lists.resize(view_frusta.len(), Default::default());
+                membership_changed = true;
             }
-            union.sort_unstable();
-            let lists = visible_entities.entities.entry(*view).or_default();
-            lists.resize(view_frusta.len(), Default::default());
-            for (index, list) in lists.iter_mut().enumerate() {
-                list.entities.clear();
-                for thread_lists in view_visible_entities_queue.iter_mut() {
-                    list.entities.append(&mut thread_lists[index]);
+            for (cascade, list) in lists.iter_mut().enumerate().take(CullingFaces::MAX) {
+                if difference & (1 << cascade) != 0 {
+                    membership_changed |=
+                        replace_members(list, old.faces.select(casters, 1 << cascade));
                 }
-                list.shrink();
-                list.entities.sort_unstable();
             }
-            publication.push(Arc::clone(&old.union));
+            if difference != 0 {
+                let union = Arc::make_mut(&mut old.union);
+                union.clear();
+                union.extend(
+                    old.faces
+                        .select(casters, u8::MAX)
+                        .map(|object| object.entity),
+                );
+            }
+            // `ViewVisibility` is computed anew in every frame. Hand the kept
+            // members to `publish_shadow_caster_visibility`, which marks them
+            // in the same frame without exclusive world access.
+            published.0.push(Arc::clone(&old.union));
+        }
+        if membership_changed {
+            visible_entities.set_changed();
         }
     }
-
-    // ViewVisibility is a per-frame union. Hand the retained immutable
-    // memberships to `publish_shadow_caster_visibility`, which marks them in
-    // the same frame without exclusive world access.
-    published.0.append(&mut publication);
 }
+
+/// How many tests against the cascades of a sun are worth a task of their own.
+const DIRECTIONAL_TESTS_PER_TASK: usize = 4096;
+
+/// The planes of a cascade that casters can miss: all but the near one, as they
+/// can be upstream of it.
+const DIRECTIONAL_PLANES: [usize; 5] = [0, 1, 2, 3, ViewFrustum::FAR_PLANE_IDX];
 
 #[doc(hidden)]
 #[derive(Default)]
@@ -730,69 +762,69 @@ pub struct DirectionalVisibilityView {
     layers: RenderLayers,
     frusta: SmallVec<[Frustum; 4]>,
     receiver_bounds: SmallVec<[Option<DirectionalShadowReceiverBounds>; 4]>,
+    faces: CullingFaces,
     union: Arc<Vec<Entity>>,
 }
 
-#[doc(hidden)]
-#[derive(Default)]
-pub struct DirectionalVisibilityDecision {
-    visible: bool,
-    cascades: SmallVec<[usize; 4]>,
-}
-
+/// The cascades of `near` that `caster` reaches, a bit each. A light has at most
+/// [`CullingFaces::MAX`] of them, more than a renderer draws.
 #[inline]
-fn visit_directional_caster(
-    entity: Entity,
-    inherited: &InheritedVisibility,
-    layers: Option<&RenderLayers>,
-    aabb: Option<&Aabb>,
-    transform: Option<&GlobalTransform>,
-    range: bool,
-    no_frustum: bool,
+fn directional_caster_cascades(
+    caster: &ShadowCaster,
+    near: Near,
     view: Entity,
     view_mask: &RenderLayers,
     frusta: &[Frustum],
-    bounds: &[Option<DirectionalShadowReceiverBounds>],
+    receivers: &[Option<DirectionalShadowReceiverBounds>],
     ranges: Option<&VisibleEntityRanges>,
-    mut selected: impl FnMut(usize),
-) -> bool {
-    if !inherited.get() || !view_mask.intersects(layers.unwrap_or_default()) {
-        return false;
+) -> u8 {
+    if !caster.inherited || !view_mask.intersects(&caster.layers) {
+        return 0;
     }
-    if range && ranges.is_some_and(|ranges| !ranges.entity_is_in_range_of_view(entity, view)) {
-        return false;
+    if caster.has_range
+        && ranges.is_some_and(|ranges| !ranges.entity_is_in_range_of_view(caster.entity, view))
+    {
+        return 0;
     }
-    if let (Some(aabb), Some(transform)) = (aabb, transform) {
-        let mut visible = false;
-        let affine = transform.affine();
-        let caster = OnceCell::new();
-        for (index, frustum) in frusta.iter().enumerate() {
-            // Directional casters can be upstream of the receiver's near plane.
-            if !no_frustum
-                && (!frustum.intersects_obb(aabb, &affine, false, true)
-                    || bounds[index].is_some_and(|bounds| {
-                        caster
-                            .get_or_init(|| ShadowCasterBounds::new(aabb, transform))
-                            .as_ref()
-                            .is_some_and(|caster| {
-                                caster_is_outside_directional_shadow_receiver_bounds(
-                                    caster, &bounds,
-                                )
-                            })
-                    }))
-            {
-                continue;
-            }
-            visible = true;
-            selected(index);
-        }
-        visible
-    } else {
-        for index in 0..frusta.len() {
-            selected(index);
-        }
-        true
+    frusta
+        .iter()
+        .zip(receivers)
+        .take(CullingFaces::MAX)
+        .enumerate()
+        .fold(0, |cascades, (index, (frustum, receiver))| {
+            cascades
+                | near.decide(index, || match &caster.bounds {
+                    Some(bounds) if !caster.no_frustum => {
+                        // Directional casters can be upstream of the receiver's near plane.
+                        frustum.intersects_obb(&bounds.aabb, &bounds.world_from_local, false, true)
+                            && !receiver.as_ref().zip(caster.data.as_ref()).is_some_and(
+                                |(receiver, caster)| {
+                                    caster_is_outside_directional_shadow_receiver_bounds(
+                                        caster, receiver,
+                                    )
+                                },
+                            )
+                    }
+                    _ => true,
+                })
+        })
+}
+
+/// The planes around what a cascade shades, for the quick test of its casters.
+fn receiver_planes(receiver: &DirectionalShadowReceiverBounds) -> SmallVec<[Vec4; 20]> {
+    let [x, y] = [0, 1].map(|row| receiver.clip_from_world.row(row));
+    let mut planes = SmallVec::new();
+    planes.extend(planes_between(x, receiver.min.x, receiver.max.x));
+    planes.extend(planes_between(y, receiver.min.y, receiver.max.y));
+    for axis in &receiver.axes[..usize::from(receiver.vertex_count)] {
+        let padding = receiver.padding.dot(axis.direction.abs());
+        planes.extend(planes_between(
+            x * axis.direction.x + y * axis.direction.y,
+            axis.min - padding,
+            axis.max + padding,
+        ));
     }
+    planes
 }
 
 /// Conservative screen-receiver bounds in directional-light clip space.
@@ -1063,7 +1095,9 @@ fn frustum_corners_with_temporal_jitter_margin(
 
 /// World-space bounds of a shadow caster, shared by its tests against the
 /// receivers of all cascades.
-struct ShadowCasterBounds {
+#[doc(hidden)]
+#[derive(Clone, PartialEq)]
+pub struct ShadowCasterBounds {
     center: DVec4,
     center_magnitude: DVec4,
     half_extents: DVec4,
@@ -1141,67 +1175,16 @@ fn caster_is_outside_directional_shadow_receiver_bounds(
     false
 }
 
-type LocalCasterQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static InheritedVisibility,
-        Option<&'static RenderLayers>,
-        Option<&'static Aabb>,
-        Option<&'static GlobalTransform>,
-        Has<VisibilityRange>,
-        Has<NoFrustumCulling>,
-    ),
-    (
-        Without<NotShadowCaster>,
-        Without<DirectionalLight>,
-        Without<NoCpuCulling>,
-        With<Mesh3d>,
-        With<ViewVisibility>,
-    ),
->;
-
+#[doc(hidden)]
 #[derive(Default)]
-struct LocalShadowView {
+pub struct LocalShadowView {
     center: Vec3A,
     range: f32,
     layers: RenderLayers,
     frusta: SmallVec<[Frustum; 6]>,
     origin: Option<Entity>,
+    faces: CullingFaces,
     union: Arc<Vec<Entity>>,
-}
-
-impl LocalShadowView {
-    fn matches(
-        &self,
-        sphere: &Sphere,
-        layers: &RenderLayers,
-        frusta: &[Frustum],
-        origin: Option<Entity>,
-    ) -> bool {
-        self.center == sphere.center
-            && self.range == sphere.radius
-            && self.layers == *layers
-            && self.origin == origin
-            && self.frusta.len() == frusta.len()
-            && self.frusta.iter().zip(frusta).all(|(a, b)| a.0 == b.0)
-    }
-}
-
-struct LocalShadowJob {
-    entity: Entity,
-    point: bool,
-    sphere: Sphere,
-    layers: RenderLayers,
-    frusta: SmallVec<[Frustum; 6]>,
-}
-
-#[derive(Default)]
-struct LocalShadowScratch {
-    queues: Parallel<Vec<Vec<(Entity, u8)>>>,
-    decisions: Vec<(Entity, u8)>,
-    merge: Vec<Entity>,
 }
 
 #[doc(hidden)]
@@ -1209,148 +1192,129 @@ struct LocalShadowScratch {
 pub struct LocalShadowVisibilityCache {
     points: EntityHashMap<LocalShadowView>,
     spots: EntityHashMap<LocalShadowView>,
-    dirty: Vec<Entity>,
-    jobs: Vec<LocalShadowJob>,
-    scratch: LocalShadowScratch,
 }
 
-// A bit per shadow face. This uses the same layer, range, sphere and frustum
-// tests for both sparse reconciliation and a full native parallel traversal.
+/// The faces of `near` of the shadow map of a lamp that `caster` reaches, a bit
+/// each.
+#[inline]
 fn local_caster_faces(
-    entity: Entity,
-    inherited: &InheritedVisibility,
-    layers: Option<&RenderLayers>,
-    aabb: Option<&Aabb>,
-    transform: Option<&GlobalTransform>,
-    has_range: bool,
-    no_frustum: bool,
-    view_mask: &RenderLayers,
+    caster: &ShadowCaster,
+    near: Near,
+    layers: &RenderLayers,
     sphere: &Sphere,
     frusta: &[Frustum],
     origin: Option<Entity>,
     ranges: Option<&VisibleEntityRanges>,
 ) -> u8 {
-    if !inherited.get() || !view_mask.intersects(layers.unwrap_or_default()) {
+    if !caster.inherited || !layers.intersects(&caster.layers) {
         return 0;
     }
-    if has_range
+    if caster.has_range
         && ranges.is_some_and(|ranges| {
-            origin.is_none_or(|origin| !ranges.entity_is_in_range_of_view(entity, origin))
+            origin.is_none_or(|origin| !ranges.entity_is_in_range_of_view(caster.entity, origin))
         })
     {
         return 0;
     }
-    if no_frustum || aabb.is_none() || transform.is_none() {
-        return (1_u8 << frusta.len()) - 1;
-    }
-    let model_to_world = transform.unwrap().affine();
-    let aabb = aabb.unwrap();
-    if !sphere.intersects_obb(aabb, &model_to_world) {
+    let Some(bounds) = caster.bounds.as_ref().filter(|_| !caster.no_frustum) else {
+        return near.maybe;
+    };
+    let reaches = near.surely != 0 || sphere.intersects_obb(&bounds.aabb, &bounds.world_from_local);
+    if !reaches {
         return 0;
     }
-    frusta.iter().enumerate().fold(0, |mask, (index, frustum)| {
-        if frustum.intersects_obb(aabb, &model_to_world, true, true) {
-            mask | (1 << index)
-        } else {
-            mask
-        }
-    })
-}
-
-fn reconcile_local_shadow_view<'a>(
-    view: &mut LocalShadowView,
-    dirty: &[Entity],
-    scratch: &mut LocalShadowScratch,
-    sphere: &Sphere,
-    layers: &RenderLayers,
-    frusta: &[Frustum],
-    origin: Option<Entity>,
-    ranges: Option<&VisibleEntityRanges>,
-    casters: &LocalCasterQuery,
-    lists: impl Iterator<Item = &'a mut VisibleMeshEntities>,
-) -> bool {
-    let test = |(entity, inherited, mask, aabb, transform, range, no_frustum)| {
-        local_caster_faces(
-            entity, inherited, mask, aabb, transform, range, no_frustum, layers, sphere, frusta,
-            origin, ranges,
-        )
-    };
-    scratch.decisions.clear();
-    scratch.decisions.extend(
-        dirty
-            .iter()
-            .map(|&entity| (entity, casters.get(entity).map_or(0, test))),
-    );
-    let mut membership_changed = false;
-    let union = Arc::make_mut(&mut view.union);
-    if scratch
-        .decisions
+    frusta
         .iter()
-        .any(|(entity, mask)| union.binary_search(entity).is_ok() != (*mask != 0))
-    {
-        reconcile_sorted_visibility(
-            union,
-            &scratch.decisions,
-            |mask| usize::from(*mask != 0),
-            &mut scratch.merge,
-        );
-    }
-    for (face, list) in lists.enumerate() {
-        let bit = 1 << face;
-        if scratch
-            .decisions
-            .iter()
-            .any(|(entity, mask)| list.entities.binary_search(entity).is_ok() != (mask & bit != 0))
-        {
-            reconcile_sorted_visibility(
-                &mut list.entities,
-                &scratch.decisions,
-                |mask| usize::from(mask & bit != 0),
-                &mut scratch.merge,
-            );
-            membership_changed = true;
-        }
-    }
-    membership_changed
+        .enumerate()
+        .fold(0, |faces, (index, frustum)| {
+            faces
+                | near.decide(index, || {
+                    frustum.intersects_obb(&bounds.aabb, &bounds.world_from_local, true, true)
+                })
+        })
 }
 
-fn publish_full_local_shadow_view<'a>(
-    view: &mut LocalShadowView,
-    job: &LocalShadowJob,
-    origin: Option<Entity>,
-    decisions: &[(Entity, u8)],
-    lists: impl Iterator<Item = &'a mut VisibleMeshEntities>,
-) -> bool {
-    let mut membership_changed = false;
-    let union = Arc::make_mut(&mut view.union);
-    union.clear();
-    union.extend(decisions.iter().map(|(entity, _)| *entity));
-    for (face, list) in lists.enumerate() {
-        let selected = || {
-            decisions
-                .iter()
-                .filter_map(|(entity, mask)| (mask & (1 << face) != 0).then_some(*entity))
-        };
-        if !list.entities.iter().copied().eq(selected()) {
-            list.entities.clear();
-            list.entities.extend(selected());
-            membership_changed = true;
+impl LocalShadowView {
+    /// Brings the members of the faces up to date and returns whether a list
+    /// changed. `keep` tells that the lists hold what the last call left.
+    fn update<'a>(
+        &mut self,
+        casters: &CullingTable<Option<ShadowCasterBounds>>,
+        keep: bool,
+        sphere: Sphere,
+        layers: &RenderLayers,
+        frusta: &[Frustum],
+        origin: Option<Entity>,
+        ranges: Option<&VisibleEntityRanges>,
+        lists: impl Iterator<Item = &'a mut VisibleMeshEntities>,
+    ) -> bool {
+        let rests = self.center == sphere.center
+            && self.range == sphere.radius
+            && self.layers == *layers
+            && self.origin == origin
+            && self.frusta.len() == frusta.len()
+            && self.frusta.iter().zip(frusta).all(|(a, b)| a.0 == b.0);
+        let planes: SmallVec<[Planes; 6]> = frusta
+            .iter()
+            .map(|frustum| Planes::of_frustum(frustum, &LOCAL_PLANES))
+            .collect();
+        let mut difference = self.faces.update(
+            casters,
+            rests,
+            LOCAL_TESTS_PER_TASK,
+            |whereabouts| {
+                let ball = whereabouts.in_ball(&sphere);
+                if ball.maybe {
+                    Near::of_faces(planes.iter().map(|face| ball.and(face.hold(whereabouts))))
+                } else {
+                    Near::default()
+                }
+            },
+            |caster, near| {
+                local_caster_faces(caster, near, layers, &sphere, frusta, origin, ranges)
+            },
+        );
+        if !keep {
+            difference = u8::MAX;
         }
+        self.center = sphere.center;
+        self.range = sphere.radius;
+        self.layers.clone_from(layers);
+        self.frusta.clear();
+        self.frusta.extend_from_slice(frusta);
+        self.origin = origin;
+        if difference == 0 {
+            return false;
+        }
+        let union = Arc::make_mut(&mut self.union);
+        union.clear();
+        union.extend(
+            self.faces
+                .select(casters, u8::MAX)
+                .map(|object| object.entity),
+        );
+        let mut membership_changed = false;
+        for (face, list) in lists.enumerate() {
+            if difference & (1 << face) != 0 {
+                membership_changed |= replace_members(list, self.faces.select(casters, 1 << face));
+            }
+        }
+        membership_changed
     }
-    view.center = job.sphere.center;
-    view.range = job.sphere.radius;
-    view.layers.clone_from(&job.layers);
-    view.frusta.clone_from(&job.frusta);
-    view.origin = origin;
-    membership_changed
 }
+
+/// How many tests against the reach of a lamp are worth a task of their own.
+const LOCAL_TESTS_PER_TASK: usize = 4096;
+
+/// The planes of a face of the shadow map of a lamp.
+const LOCAL_PLANES: [usize; 6] = [0, 1, 2, 3, 4, 5];
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
-/// map rendering can work. Retains exact memberships for unchanged light views
-/// and reconciles changed casters, while republishing their per-frame visibility union.
+/// map rendering can work. A lamp that rests tests only the casters that changed.
 /// Entities with [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_point_light_mesh_visibility(
     mut published: ResMut<LocalShadowCasterPublication>,
+    casters: Res<ShadowCasterTable>,
     visible_point_lights: Query<&VisibleEntities>,
     mut point_lights: Query<(
         Ref<PointLight>,
@@ -1366,62 +1330,6 @@ pub fn check_point_light_mesh_visibility(
         &mut VisibleMeshEntities,
         Option<&RenderLayers>,
     )>,
-    casters: LocalCasterQuery,
-    changed: Query<
-        Entity,
-        (
-            With<Mesh3d>,
-            With<InheritedVisibility>,
-            Or<(
-                Changed<Mesh3d>,
-                Changed<InheritedVisibility>,
-                Changed<RenderLayers>,
-                Added<ViewVisibility>,
-                Changed<Aabb>,
-                Changed<GlobalTransform>,
-                Added<NotShadowCaster>,
-                Added<DirectionalLight>,
-                Added<NoCpuCulling>,
-                Added<NoFrustumCulling>,
-                With<VisibilityRange>,
-            )>,
-        ),
-    >,
-    disabled: Query<
-        Entity,
-        (
-            With<Mesh3d>,
-            Added<bevy_ecs::entity_disabling::Disabled>,
-            Allow<bevy_ecs::entity_disabling::Disabled>,
-        ),
-    >,
-    (
-        mut removed_mesh,
-        mut removed_inherited,
-        mut removed_layers,
-        mut removed_aabb,
-        mut removed_transform,
-        mut removed_not_caster,
-        mut removed_light,
-        mut removed_no_cpu,
-        mut removed_no_frustum,
-        mut removed_range,
-        mut removed_visibility,
-        mut enabled,
-    ): (
-        RemovedComponents<Mesh3d>,
-        RemovedComponents<InheritedVisibility>,
-        RemovedComponents<RenderLayers>,
-        RemovedComponents<Aabb>,
-        RemovedComponents<GlobalTransform>,
-        RemovedComponents<NotShadowCaster>,
-        RemovedComponents<DirectionalLight>,
-        RemovedComponents<NoCpuCulling>,
-        RemovedComponents<NoFrustumCulling>,
-        RemovedComponents<VisibilityRange>,
-        RemovedComponents<ViewVisibility>,
-        RemovedComponents<bevy_ecs::entity_disabling::Disabled>,
-    ),
     mut camera_query: Query<(Entity, &RenderTarget), With<Camera>>,
     mut shadow_lod_origin_query: Query<Entity, With<ShadowLodOrigin>>,
     mut point_and_spot_light_query: Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>,
@@ -1429,34 +1337,15 @@ pub fn check_point_light_mesh_visibility(
     mut cache: Local<LocalShadowVisibilityCache>,
     mut checked_lights: Local<EntityHashSet>,
 ) {
+    let casters = &casters.0;
     let cache = &mut *cache;
     checked_lights.clear();
-    cache.dirty.clear();
-    cache.dirty.extend(
-        removed_mesh
-            .read()
-            .chain(removed_inherited.read())
-            .chain(removed_layers.read())
-            .chain(removed_aabb.read())
-            .chain(removed_transform.read())
-            .chain(removed_not_caster.read())
-            .chain(removed_light.read())
-            .chain(removed_no_cpu.read())
-            .chain(removed_no_frustum.read())
-            .chain(removed_range.read())
-            .chain(removed_visibility.read())
-            .chain(enabled.read()),
-    );
     let origin = get_shadow_lod_origin(
         camera_query.transmute_lens_filtered(),
         shadow_lod_origin_query.transmute_lens_filtered(),
         point_and_spot_light_query.transmute_lens_filtered(),
     );
     let ranges = visible_entity_ranges.as_deref();
-    let mut collected = false;
-    let sparse_limit = casters.iter().len() / 4;
-    let mut publication = Vec::new();
-    cache.jobs.clear();
 
     for visible_lights in &visible_point_lights {
         for &light_entity in visible_lights.get(TypeId::of::<ClusterVisibilityClass>()) {
@@ -1467,52 +1356,24 @@ pub fn check_point_light_mesh_visibility(
                 point_lights.get_mut(light_entity)
             {
                 if light.shadow_maps_enabled {
-                    let sphere = Sphere {
-                        center: Vec3A::from(transform.translation()),
-                        radius: light.range,
-                    };
-                    let layers = layers.unwrap_or_default();
-                    let frusta = &frusta.frusta;
-                    let stable = !light.is_added()
-                        && !lists.is_changed()
-                        && cache
-                            .points
-                            .get(&light_entity)
-                            .is_some_and(|view| view.matches(&sphere, layers, frusta, origin));
-                    if stable && !collected {
-                        cache.dirty.extend(changed.iter().chain(disabled.iter()));
-                        cache.dirty.sort_unstable();
-                        cache.dirty.dedup();
-                        collected = true;
+                    let view = cache.points.entry(light_entity).or_default();
+                    let keep = !light.is_added() && !lists.is_changed();
+                    if view.update(
+                        casters,
+                        keep,
+                        Sphere {
+                            center: transform.translation_vec3a(),
+                            radius: light.range,
+                        },
+                        layers.unwrap_or_default(),
+                        &frusta.frusta,
+                        origin,
+                        ranges,
+                        lists.bypass_change_detection().iter_mut(),
+                    ) {
+                        lists.set_changed();
                     }
-                    if !stable || cache.dirty.len() > sparse_limit {
-                        cache.jobs.push(LocalShadowJob {
-                            entity: light_entity,
-                            point: true,
-                            sphere,
-                            layers: layers.clone(),
-                            frusta: SmallVec::from_slice(frusta),
-                        });
-                    } else {
-                        let view = cache.points.entry(light_entity).or_default();
-                        if !cache.dirty.is_empty()
-                            && reconcile_local_shadow_view(
-                                view,
-                                &cache.dirty,
-                                &mut cache.scratch,
-                                &sphere,
-                                layers,
-                                frusta,
-                                origin,
-                                ranges,
-                                &casters,
-                                lists.bypass_change_detection().iter_mut(),
-                            )
-                        {
-                            lists.set_changed();
-                        }
-                        publication.push(Arc::clone(&view.union));
-                    }
+                    published.0.push(Arc::clone(&view.union));
                 } else {
                     cache.points.remove(&light_entity);
                     cache.spots.remove(&light_entity);
@@ -1523,157 +1384,36 @@ pub fn check_point_light_mesh_visibility(
                 spot_lights.get_mut(light_entity)
             {
                 if light.shadow_maps_enabled {
-                    let sphere = Sphere {
-                        center: Vec3A::from(transform.translation()),
-                        radius: light.range,
-                    };
-                    let layers = layers.unwrap_or_default();
-                    let frusta = core::slice::from_ref(frustum);
-                    let stable = !light.is_added()
-                        && !list.is_changed()
-                        && cache
-                            .spots
-                            .get(&light_entity)
-                            .is_some_and(|view| view.matches(&sphere, layers, frusta, origin));
-                    if stable && !collected {
-                        cache.dirty.extend(changed.iter().chain(disabled.iter()));
-                        cache.dirty.sort_unstable();
-                        cache.dirty.dedup();
-                        collected = true;
+                    let view = cache.spots.entry(light_entity).or_default();
+                    let keep = !light.is_added() && !list.is_changed();
+                    if view.update(
+                        casters,
+                        keep,
+                        Sphere {
+                            center: transform.translation_vec3a(),
+                            radius: light.range,
+                        },
+                        layers.unwrap_or_default(),
+                        core::slice::from_ref(frustum),
+                        origin,
+                        ranges,
+                        core::iter::once(list.bypass_change_detection()),
+                    ) {
+                        list.set_changed();
                     }
-                    if !stable || cache.dirty.len() > sparse_limit {
-                        cache.jobs.push(LocalShadowJob {
-                            entity: light_entity,
-                            point: false,
-                            sphere,
-                            layers: layers.clone(),
-                            frusta: SmallVec::from_slice(frusta),
-                        });
-                    } else {
-                        let view = cache.spots.entry(light_entity).or_default();
-                        if !cache.dirty.is_empty()
-                            && reconcile_local_shadow_view(
-                                view,
-                                &cache.dirty,
-                                &mut cache.scratch,
-                                &sphere,
-                                layers,
-                                frusta,
-                                origin,
-                                ranges,
-                                &casters,
-                                core::iter::once(list.bypass_change_detection()),
-                            )
-                        {
-                            list.set_changed();
-                        }
-                        publication.push(Arc::clone(&view.union));
-                    }
+                    published.0.push(Arc::clone(&view.union));
                 } else {
                     cache.spots.remove(&light_entity);
                 }
             }
         }
     }
-    // Moving lights share one parallel archetype traversal. Every caster is
-    // borrowed once, and each worker retains distinct per-light output queues.
-    // The original sphere/OBB/frustum predicates remain the final authority.
-    if !cache.jobs.is_empty() {
-        let jobs = &cache.jobs;
-        let queues = &mut cache.scratch.queues;
-        for thread in queues.iter_mut() {
-            thread.resize_with(jobs.len(), Vec::new);
-        }
-        casters.par_iter().for_each_init(
-            || {
-                let mut thread = queues.borrow_local_mut();
-                thread.resize_with(jobs.len(), Vec::new);
-                thread
-            },
-            |thread, (entity, inherited, mask, aabb, transform, range, no_frustum)| {
-                if !inherited.get()
-                    || (range
-                        && ranges.is_some_and(|ranges| {
-                            origin.is_none_or(|origin| {
-                                !ranges.entity_is_in_range_of_view(entity, origin)
-                            })
-                        }))
-                {
-                    return;
-                }
-                for (index, job) in jobs.iter().enumerate() {
-                    // Range/inherited admission was evaluated once for all local lights.
-                    let faces = local_caster_faces(
-                        entity,
-                        inherited,
-                        mask,
-                        aabb,
-                        transform,
-                        false,
-                        no_frustum,
-                        &job.layers,
-                        &job.sphere,
-                        &job.frusta,
-                        origin,
-                        ranges,
-                    );
-                    if faces != 0 {
-                        thread[index].push((entity, faces));
-                    }
-                }
-            },
-        );
-        for (index, job) in jobs.iter().enumerate() {
-            cache.scratch.decisions.clear();
-            for thread in queues.iter_mut() {
-                cache.scratch.decisions.append(&mut thread[index]);
-            }
-            cache
-                .scratch
-                .decisions
-                .sort_unstable_by_key(|(entity, _)| *entity);
-            if job.point {
-                let Ok((_, _, _, mut lists, _)) = point_lights.get_mut(job.entity) else {
-                    continue;
-                };
-                let view = cache.points.entry(job.entity).or_default();
-                if publish_full_local_shadow_view(
-                    view,
-                    job,
-                    origin,
-                    &cache.scratch.decisions,
-                    lists.bypass_change_detection().iter_mut(),
-                ) {
-                    lists.set_changed();
-                }
-                publication.push(Arc::clone(&view.union));
-            } else {
-                let Ok((_, _, _, mut list, _)) = spot_lights.get_mut(job.entity) else {
-                    continue;
-                };
-                let view = cache.spots.entry(job.entity).or_default();
-                if publish_full_local_shadow_view(
-                    view,
-                    job,
-                    origin,
-                    &cache.scratch.decisions,
-                    core::iter::once(list.bypass_change_detection()),
-                ) {
-                    list.set_changed();
-                }
-                publication.push(Arc::clone(&view.union));
-            }
-        }
-    }
     cache
         .points
-        .retain(|entity, _| checked_lights.contains(entity) && point_lights.get(*entity).is_ok());
+        .retain(|entity, _| checked_lights.contains(entity) && point_lights.contains(*entity));
     cache
         .spots
-        .retain(|entity, _| checked_lights.contains(entity) && spot_lights.get(*entity).is_ok());
-
-    // Hand the retained memberships to `publish_shadow_caster_visibility`.
-    published.0.append(&mut publication);
+        .retain(|entity, _| checked_lights.contains(entity) && spot_lights.contains(*entity));
 }
 
 /// Determines the LOD origin for spot and point light shadow maps.
@@ -1736,7 +1476,10 @@ mod directional_shadow_receiver_tests {
 
     #[test]
     fn incremental_camera_visibility_reapplies_union_and_reconciles_sources() {
-        use bevy_camera::visibility::{check_visibility_cpu_culling, VisibilityClass};
+        use bevy_camera::visibility::{
+            check_visibility_cpu_culling, reset_view_visibility, update_camera_culling_table,
+            CameraCullingTable, VisibilityClass, WrittenViewVisibility,
+        };
         let mut app = App::new();
         app.add_plugins(bevy_app::TaskPoolPlugin::default());
         let world = app.world_mut();
@@ -1763,7 +1506,16 @@ mod directional_shadow_receiver_tests {
             );
         }
         let mut schedule = Schedule::default();
-        schedule.add_systems(check_visibility_cpu_culling);
+        world.init_resource::<CameraCullingTable>();
+        world.init_resource::<WrittenViewVisibility>();
+        schedule.add_systems(
+            (
+                reset_view_visibility,
+                update_camera_culling_table,
+                check_visibility_cpu_culling,
+            )
+                .chain(),
+        );
         schedule.run(world);
         let initial = world
             .get::<VisibleEntities>(view)
@@ -1930,11 +1682,13 @@ mod directional_shadow_receiver_tests {
                     .id()
             })
             .collect();
+        world.init_resource::<ShadowCasterTable>();
         world.init_resource::<DirectionalShadowCasterPublication>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
         schedule.add_systems(
             (
+                update_shadow_caster_table,
                 check_point_light_mesh_visibility,
                 publish_shadow_caster_visibility,
             )
@@ -2115,11 +1869,13 @@ mod directional_shadow_receiver_tests {
                     .id()
             })
             .collect();
+        world.init_resource::<ShadowCasterTable>();
         world.init_resource::<DirectionalShadowCasterPublication>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
         schedule.add_systems(
             (
+                update_shadow_caster_table,
                 check_dir_light_mesh_visibility,
                 publish_shadow_caster_visibility,
             )
@@ -2237,6 +1993,324 @@ mod directional_shadow_receiver_tests {
                 .entities[&view]
                 .len(),
             1
+        );
+    }
+
+    /// Views and objects change at random. After each step every list must hold
+    /// what a test of all objects against that view selects.
+    #[test]
+    fn kept_visibility_equals_a_test_of_all_objects() {
+        use bevy_camera::visibility::{
+            check_visibility_cpu_culling, reset_view_visibility, update_camera_culling_table,
+            CameraCullingTable, VisibilityClass, WrittenViewVisibility,
+        };
+        use bevy_math::{proj, Quat};
+
+        let mut state = 0x9e37_79b9_u32;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        fn unit(random: &mut impl FnMut() -> u32) -> f32 {
+            (random() % 10_000) as f32 / 10_000.0
+        }
+        fn placed(random: &mut impl FnMut() -> u32, size: f32) -> GlobalTransform {
+            let mut vector = |scale: f32| {
+                Vec3::new(unit(random) - 0.5, unit(random) - 0.5, unit(random) - 0.5) * scale
+            };
+            let place = Transform {
+                translation: vector(size),
+                rotation: Quat::from_scaled_axis(vector(6.0)),
+                scale: vector(3.0) + Vec3::splat(1.6),
+            };
+            // A rotation below a scale gives shear.
+            GlobalTransform::from(place)
+                * Transform::from_rotation(Quat::from_scaled_axis(vector(6.0)))
+        }
+        fn frustum(place: &GlobalTransform) -> Frustum {
+            let view = Mat4::from_quat(place.rotation()).transpose()
+                * Mat4::from_translation(-place.translation());
+            let clip = proj::perspective_infinite_reverse(1.2, 1.3, 0.1);
+            Frustum(ViewFrustum::from_clip_from_world(&(clip * view)))
+        }
+        fn object(random: &mut impl FnMut() -> u32) -> impl Bundle {
+            (
+                Mesh3d(Default::default()),
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::HIDDEN,
+                VisibilityClass(smallvec![TypeId::of::<Mesh3d>()]),
+                Aabb {
+                    center: Vec3A::new(unit(random), 0.0, unit(random)),
+                    half_extents: Vec3A::new(unit(random) * 2.0, 0.3, unit(random)),
+                },
+                placed(random, 60.0),
+            )
+        }
+
+        let mut app = App::new();
+        app.add_plugins(bevy_app::TaskPoolPlugin::default());
+        let world = app.world_mut();
+        world.init_resource::<CameraCullingTable>();
+        world.init_resource::<WrittenViewVisibility>();
+        world.init_resource::<ShadowCasterTable>();
+        world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<LocalShadowCasterPublication>();
+        let place = placed(&mut random, 20.0);
+        let camera = world
+            .spawn((
+                Camera::default(),
+                frustum(&place),
+                VisibleEntities::default(),
+            ))
+            .id();
+        let sun = world
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::VISIBLE,
+                CascadesFrusta {
+                    frusta: [(camera, vec![frustum(&place), frustum(&place)])]
+                        .into_iter()
+                        .collect(),
+                },
+            ))
+            .id();
+        let spot = world
+            .spawn((
+                SpotLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                frustum(&place),
+                place,
+            ))
+            .id();
+        let point = world
+            .spawn((
+                PointLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                CubemapFrusta {
+                    frusta: [frustum(&place); 6],
+                },
+                place,
+            ))
+            .id();
+        let lamps = world.spawn_empty().id();
+        // Enough objects for several tasks of the test against a sun.
+        let mut objects: Vec<Entity> = (0..700)
+            .map(|_| world.spawn(object(&mut random)).id())
+            .collect();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(
+            (
+                reset_view_visibility,
+                update_camera_culling_table,
+                check_visibility_cpu_culling,
+                update_shadow_caster_table,
+                check_dir_light_mesh_visibility,
+                check_point_light_mesh_visibility,
+                publish_shadow_caster_visibility,
+            )
+                .chain(),
+        );
+
+        // Lists that hold some of the objects, but not all of them.
+        let mut partial_lists = 0;
+        for step in 0..400 {
+            for _ in 0..random() % 12 {
+                let index = random() as usize % objects.len();
+                let entity = objects[index];
+                let place = placed(&mut random, 60.0);
+                let mut entity = world.entity_mut(entity);
+                match random() % 14 {
+                    0 => {
+                        entity.insert(NoFrustumCulling);
+                    }
+                    1 => {
+                        entity.remove::<NoFrustumCulling>();
+                    }
+                    2 => {
+                        entity.insert(NotShadowCaster);
+                    }
+                    3 => {
+                        entity.remove::<NotShadowCaster>();
+                    }
+                    4 => {
+                        entity.insert(RenderLayers::layer(1));
+                    }
+                    5 => {
+                        entity.remove::<RenderLayers>();
+                    }
+                    6 => {
+                        entity.insert(InheritedVisibility::HIDDEN);
+                    }
+                    7 => {
+                        entity.insert(InheritedVisibility::VISIBLE);
+                    }
+                    8 if step % 5 == 0 => {
+                        entity.despawn();
+                        objects[index] = world.spawn(object(&mut random)).id();
+                    }
+                    9 => {
+                        entity.insert(NoCpuCulling);
+                    }
+                    10 => {
+                        entity.remove::<NoCpuCulling>();
+                    }
+                    // Others may write the mark of the views.
+                    11 => {
+                        entity.insert(ViewVisibility::HIDDEN);
+                    }
+                    12 => {
+                        entity.insert(ViewVisibility::VISIBLE);
+                    }
+                    _ => {
+                        entity.insert(place);
+                    }
+                }
+            }
+            let place = placed(&mut random, 20.0);
+            match random() % 8 {
+                0 => {
+                    world.entity_mut(camera).insert(frustum(&place));
+                }
+                1 => {
+                    let frusta = vec![frustum(&place), frustum(&placed(&mut random, 20.0))];
+                    world
+                        .get_mut::<CascadesFrusta>(sun)
+                        .unwrap()
+                        .frusta
+                        .insert(camera, frusta);
+                }
+                2 => {
+                    world.entity_mut(spot).insert((frustum(&place), place));
+                }
+                3 => {
+                    let frusta = core::array::from_fn(|_| frustum(&placed(&mut random, 20.0)));
+                    world
+                        .entity_mut(point)
+                        .insert((CubemapFrusta { frusta }, place));
+                }
+                4 => {
+                    let mut visible = VisibleEntities::default();
+                    if random() % 2 == 0 {
+                        visible.push(spot, TypeId::of::<ClusterVisibilityClass>());
+                    }
+                    visible.push(point, TypeId::of::<ClusterVisibilityClass>());
+                    world.entity_mut(lamps).insert(visible);
+                }
+                _ => {}
+            }
+            schedule.run(world);
+
+            let mut query = world.query::<(
+                Entity,
+                &InheritedVisibility,
+                Option<&RenderLayers>,
+                &Aabb,
+                &GlobalTransform,
+                Has<NoFrustumCulling>,
+                Has<NotShadowCaster>,
+                Has<NoCpuCulling>,
+            )>();
+            let mut union = EntityHashSet::default();
+            let mut select = |shadow: bool, test: &dyn Fn(&Aabb, &GlobalTransform) -> bool| {
+                let mut selected: Vec<Entity> = query
+                    .iter(world)
+                    .filter(
+                        |(_, inherited, layers, aabb, place, no_frustum, no_caster, gpu)| {
+                            inherited.get()
+                                && RenderLayers::default().intersects(layers.unwrap_or_default())
+                                && !(shadow && *no_caster)
+                                && !gpu
+                                && (*no_frustum || test(aabb, place))
+                        },
+                    )
+                    .map(|(entity, ..)| entity)
+                    .collect();
+                selected.sort_unstable();
+                partial_lists += usize::from((20..500).contains(&selected.len()));
+                union.extend(selected.iter().copied());
+                selected
+            };
+            let view = *world.get::<Frustum>(camera).unwrap();
+            assert_eq!(
+                world
+                    .get::<VisibleEntities>(camera)
+                    .unwrap()
+                    .get(TypeId::of::<Mesh3d>()),
+                select(false, &|aabb, place| {
+                    let sphere = Sphere {
+                        center: place.affine().transform_point3a(aabb.center),
+                        radius: place.radius_vec3a(aabb.half_extents),
+                    };
+                    view.intersects_sphere(&sphere, false)
+                        && view.intersects_obb(aabb, &place.affine(), true, false)
+                }),
+                "camera, step {step}"
+            );
+            let cascades = &world.get::<CascadesFrusta>(sun).unwrap().frusta[&camera];
+            let lists = &world.get::<CascadesVisibleEntities>(sun).unwrap().entities[&camera];
+            for (frustum, list) in cascades.iter().zip(lists) {
+                let expected = select(true, &|aabb, place| {
+                    frustum.intersects_obb(aabb, &place.affine(), false, true)
+                });
+                assert_eq!(list.entities, expected, "sun, step {step}");
+            }
+            let lit: Vec<Entity> = world
+                .get::<VisibleEntities>(lamps)
+                .map(|lamps| lamps.get(TypeId::of::<ClusterVisibilityClass>()).to_vec())
+                .unwrap_or_default();
+            let reach = |lamp: Entity, range: f32| Sphere {
+                center: world
+                    .get::<GlobalTransform>(lamp)
+                    .unwrap()
+                    .translation_vec3a(),
+                radius: range,
+            };
+            if lit.contains(&spot) {
+                let sphere = reach(spot, world.get::<SpotLight>(spot).unwrap().range);
+                let frustum = world.get::<Frustum>(spot).unwrap();
+                let expected = select(true, &|aabb, place| {
+                    sphere.intersects_obb(aabb, &place.affine())
+                        && frustum.intersects_obb(aabb, &place.affine(), true, true)
+                });
+                let list = world.get::<VisibleMeshEntities>(spot).unwrap();
+                assert_eq!(list.entities, expected, "spot light, step {step}");
+            }
+            if lit.contains(&point) {
+                let sphere = reach(point, world.get::<PointLight>(point).unwrap().range);
+                let faces = world.get::<CubemapFrusta>(point).unwrap();
+                let lists = world.get::<CubemapVisibleEntities>(point).unwrap();
+                for (frustum, list) in faces.iter().zip(lists.iter()) {
+                    let expected = select(true, &|aabb, place| {
+                        sphere.intersects_obb(aabb, &place.affine())
+                            && frustum.intersects_obb(aabb, &place.affine(), true, true)
+                    });
+                    assert_eq!(list.entities, expected, "point light, step {step}");
+                }
+            }
+            for &entity in &objects {
+                if world.get::<NoCpuCulling>(entity).is_some() {
+                    continue;
+                }
+                assert_eq!(
+                    world.get::<ViewVisibility>(entity).unwrap().get(),
+                    union.contains(&entity),
+                    "union, step {step}"
+                );
+            }
+        }
+        assert!(
+            partial_lists > 1000,
+            "only {partial_lists} lists were partial"
         );
     }
 
@@ -2371,6 +2445,90 @@ mod directional_shadow_receiver_tests {
             &GlobalTransform::IDENTITY,
             &receivers,
         ));
+    }
+
+    /// The quick test against a receiver must agree with the full test wherever
+    /// it decides.
+    #[test]
+    fn the_quick_test_against_a_receiver_agrees_with_the_full_test() {
+        use bevy_camera::visibility::culling::Place;
+        use bevy_math::Quat;
+        let mut state = 0x9e37_79b9_u32;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f64::from(state) / f64::from(u32::MAX)
+        };
+        let (mut inside, mut outside) = (0, 0);
+        for _ in 0..20_000 {
+            let mut vector = |scale: f64| DVec2::new(unit() - 0.5, unit() - 0.5) * scale;
+            let (turn, corner) = (vector(6.0), vector(1.5));
+            let size = vector(1.0).abs() + DVec2::splat(0.05);
+            let (place, lift, bounds) = (vector(150.0), vector(150.0), vector(30.0).abs());
+            let mut receiver = receiver_bounds(corner, corner + size);
+            receiver.clip_from_world = DMat4::from_scale(DVec2::splat(0.01).extend(0.01))
+                * DMat4::from_axis_angle(bevy_math::DVec3::X, turn.x)
+                * DMat4::from_axis_angle(bevy_math::DVec3::Y, turn.y)
+                * DMat4::from_translation(lift.extend(turn.x));
+            let aabb = Aabb {
+                center: Vec3A::new(1.0, 2.0, 3.0),
+                half_extents: Vec3A::new(bounds.x as f32, bounds.y as f32, 1.0),
+            };
+            let transform = GlobalTransform::from(Transform {
+                translation: place.extend(lift.x).as_vec3(),
+                rotation: Quat::from_rotation_y(turn.y as f32),
+                scale: Vec3::new(1.0, 0.5, 2.0),
+            });
+            let mut table = CullingTable::<()>::default();
+            table.begin();
+            table.set(
+                Entity::PLACEHOLDER,
+                |_| false,
+                || {
+                    CullingObject::new(
+                        Entity::PLACEHOLDER,
+                        &InheritedVisibility::VISIBLE,
+                        None,
+                        Some(CullingBounds::new(&aabb, &transform)),
+                        None,
+                        false,
+                        false,
+                        (),
+                    )
+                },
+            );
+            table.finish();
+            let planes = Planes::new(receiver_planes(&receiver).into_iter());
+            let place = std::sync::Mutex::new(None);
+            CullingFaces::default().update(
+                &table,
+                false,
+                1,
+                |whereabouts| {
+                    *place.lock().unwrap() = Some(planes.hold(whereabouts));
+                    Near::default()
+                },
+                |_, _| 0,
+            );
+            let is_outside =
+                aabb_is_outside_directional_shadow_receiver_bounds(&aabb, &transform, &receiver);
+            match place.into_inner().unwrap().unwrap() {
+                Place { maybe: false, .. } => {
+                    outside += 1;
+                    assert!(is_outside);
+                }
+                Place { surely: true, .. } => {
+                    inside += 1;
+                    assert!(!is_outside);
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            inside > 300 && outside > 1000,
+            "{inside} inside, {outside} outside"
+        );
     }
 
     #[test]

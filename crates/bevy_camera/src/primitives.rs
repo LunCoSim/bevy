@@ -191,7 +191,7 @@ impl From<Sphere> for Aabb {
 ///
 /// If both [`Aabb`] and [`Sphere`] are present on an entity, [`Aabb`] takes
 /// precedence.
-#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+#[derive(Component, Clone, Copy, Debug, Default, Reflect, PartialEq)]
 #[reflect(Component, Clone, Debug, Default)]
 pub struct Sphere {
     /// The center of the sphere.
