@@ -650,6 +650,9 @@ fn point_light(
     let distance_square = dot(light_to_frag, light_to_frag);
     let distance = sqrt(distance_square);
     let rangeAttenuation = getDistanceAttenuation(distance_square, (*light).color_inverse_square_range.w);
+    if rangeAttenuation == 0.0 {
+        return vec3(0.0);
+    }
 
     // Base layer
 
@@ -799,9 +802,6 @@ fn spot_light(
     input: ptr<function, LightingInput>,
     enable_diffuse: bool
 ) -> vec3<f32> {
-    // reuse the point light calculations
-    let point_light = point_light(light_id, input, enable_diffuse, false);
-
     let light = &view_bindings::clustered_lights.data[light_id];
 
     // reconstruct spot dir from x/z and y-direction flag
@@ -818,6 +818,13 @@ fn spot_light(
     let cd = dot(-spot_dir, normalize(light_to_frag));
     let attenuation = saturate(cd * (*light).light_custom_data.z + (*light).light_custom_data.w);
     let spot_attenuation = attenuation * attenuation;
+    // Most of the pixels a cluster gives to a spot light lie outside its cone.
+    if spot_attenuation == 0.0 {
+        return vec3(0.0);
+    }
+
+    // reuse the point light calculations
+    let point_light = point_light(light_id, input, enable_diffuse, false);
 
     var texture_sample = 1f;
 
