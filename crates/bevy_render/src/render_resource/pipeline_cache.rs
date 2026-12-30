@@ -17,14 +17,17 @@ use bevy_ecs::{
     system::{Res, ResMut},
 };
 use bevy_log::error;
-use bevy_platform::collections::{hash_map::RawEntryMut, HashMap, HashSet};
+use bevy_platform::{
+    collections::{hash_map::RawEntryMut, HashMap, HashSet},
+    time::Instant,
+};
 use bevy_shader::{
     CachedPipelineId, Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal,
     ValidateShader,
 };
 use bevy_tasks::Task;
 use bevy_utils::default;
-use core::{future::Future, mem};
+use core::{future::Future, mem, time::Duration};
 use std::sync::{Mutex, PoisonError};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
@@ -202,6 +205,9 @@ impl BindGroupLayoutCache {
         .clone()
     }
 }
+
+/// Time in which a page starts to compile pipelines in one frame.
+const PIPELINE_TIME_PER_FRAME: Duration = Duration::from_millis(12);
 
 /// Cache for render and compute pipelines.
 ///
@@ -387,6 +393,12 @@ impl PipelineCache {
     pub fn block_on_render_pipeline(&mut self, id: CachedRenderPipelineId) {
         if self.pipelines.len() <= id.id() {
             self.process_queue();
+        }
+
+        if matches!(self.pipelines[id.id()].state, CachedPipelineState::Queued) {
+            let mut pipelines = mem::take(&mut self.pipelines);
+            self.process_pipeline(&mut pipelines[id.id()], id.id());
+            self.pipelines = pipelines;
         }
 
         let state = &mut self.pipelines[id.id()].state;
@@ -876,7 +888,17 @@ impl PipelineCache {
             }
         }
 
+        let started = Instant::now();
         for id in waiting_pipelines {
+            // A page compiles on the thread that draws it. What does not fit into
+            // the frame waits for the next one.
+            if cfg!(target_arch = "wasm32")
+                && matches!(pipelines[id].state, CachedPipelineState::Queued)
+                && started.elapsed() > PIPELINE_TIME_PER_FRAME
+            {
+                self.waiting_pipelines.insert(id);
+                continue;
+            }
             self.process_pipeline(&mut pipelines[id], id);
         }
 
