@@ -26,7 +26,7 @@ use crate::{
     event::{Event, EventKey},
     observer::Observers,
     query::DebugCheckedUnwrap,
-    storage::{ImmutableSparseSet, SparseArray, SparseSet, TableId, TableRow},
+    storage::{ImmutableSparseSet, SparseSet, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -206,12 +206,15 @@ impl BundleComponentStatus for SpawnBundleStatus {
 /// operation that has moved an entity along that edge has not been performed
 /// yet.
 ///
+/// The edges are maps, because an archetype sees only few of the bundles of a [`World`]:
+/// arrays indexed by [`BundleId`] grow with the number of archetypes times bundles.
+///
 /// [`World`]: crate::world::World
 #[derive(Default)]
 pub struct Edges {
-    insert_bundle: SparseArray<BundleId, ArchetypeAfterBundleInsert>,
-    remove_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
-    take_bundle: SparseArray<BundleId, Option<ArchetypeId>>,
+    insert_bundle: HashMap<BundleId, ArchetypeAfterBundleInsert>,
+    remove_bundle: HashMap<BundleId, Option<ArchetypeId>>,
+    take_bundle: HashMap<BundleId, Option<ArchetypeId>>,
 }
 
 impl Edges {
@@ -233,7 +236,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<&ArchetypeAfterBundleInsert> {
-        self.insert_bundle.get(bundle_id)
+        self.insert_bundle.get(&bundle_id)
     }
 
     /// Caches the target archetype when inserting a bundle into the source archetype.
@@ -276,7 +279,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.remove_bundle.get(bundle_id).cloned()
+        self.remove_bundle.get(&bundle_id).cloned()
     }
 
     /// Caches the target archetype when removing a bundle from the source archetype.
@@ -305,7 +308,7 @@ impl Edges {
         &self,
         bundle_id: BundleId,
     ) -> Option<Option<ArchetypeId>> {
-        self.take_bundle.get(bundle_id).cloned()
+        self.take_bundle.get(&bundle_id).cloned()
     }
 
     /// Caches the target archetype when taking a bundle from the source archetype.
@@ -997,5 +1000,43 @@ impl IndexMut<ArchetypeId> for Archetypes {
     #[inline]
     fn index_mut(&mut self, index: ArchetypeId) -> &mut Self::Output {
         &mut self.archetypes[index.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::World;
+    use alloc::vec::Vec;
+
+    #[derive(crate::component::Component)]
+    struct A;
+    #[derive(crate::component::Component)]
+    struct B;
+
+    #[test]
+    fn edges_hold_only_the_moves_that_were_made() {
+        let mut world = World::new();
+        let entity = world.spawn(A).id();
+        let source = world.entity(entity).archetype().id();
+        world.entity_mut(entity).insert(B);
+        let target = world.entity(entity).archetype().id();
+        world.entity_mut(entity).remove::<B>();
+
+        let edges = world.archetypes()[source].edges();
+        let inserted: Vec<_> = edges
+            .insert_bundle
+            .values()
+            .map(|edge| edge.archetype_id)
+            .collect();
+        assert_eq!(inserted, [target]);
+        assert!(edges.remove_bundle.is_empty());
+        let removed: Vec<_> = world.archetypes()[target]
+            .edges()
+            .remove_bundle
+            .values()
+            .copied()
+            .collect();
+        assert_eq!(removed, [Some(source)]);
     }
 }
