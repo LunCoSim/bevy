@@ -85,6 +85,75 @@ fn scan_wesl_imports(
     imports
 }
 
+/// The names that a WESL module declares, none when it does not parse.
+fn wesl_declarations(source: &[u8]) -> Vec<String> {
+    use wesl::syntax::GlobalDeclaration;
+
+    core::str::from_utf8(source)
+        .ok()
+        .and_then(|source| source.parse::<wesl::syntax::TranslationUnit>().ok())
+        .map(|unit| {
+            unit.global_declarations
+                .iter()
+                .filter_map(|declaration| match declaration.node() {
+                    GlobalDeclaration::Declaration(item) => Some(&item.ident),
+                    GlobalDeclaration::TypeAlias(item) => Some(&item.ident),
+                    GlobalDeclaration::Struct(item) => Some(&item.ident),
+                    GlobalDeclaration::Function(item) => Some(&item.ident),
+                    _ => None,
+                })
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Finds the files behind the imports of a WESL shader.
+///
+/// `import super::noise::hash;` names the item `hash` of the file `noise` or the
+/// file `noise/hash`. The file of the longer path is asked for only when the
+/// shorter one does not declare the item.
+#[derive(Default)]
+struct WeslFileSearch {
+    /// Each import looked at, with the declarations of its file.
+    seen: Vec<(ShaderImport, Vec<String>)>,
+}
+
+impl WeslFileSearch {
+    /// The file to read for `import`, if it can be one.
+    fn file(&mut self, import: &ShaderImport) -> Option<String> {
+        let (separator, path) = match import {
+            ShaderImport::AssetPath(path) => ("/", path),
+            ShaderImport::Custom(path) => ("::", path),
+        };
+        let is_item = path.rsplit_once(separator).is_some_and(|(module, item)| {
+            self.seen.iter().any(|(seen, declared)| {
+                let seen = match (seen, import) {
+                    (ShaderImport::AssetPath(seen), ShaderImport::AssetPath(_))
+                    | (ShaderImport::Custom(seen), ShaderImport::Custom(_)) => seen,
+                    _ => return false,
+                };
+                seen == module && declared.iter().any(|name| name == item)
+            })
+        });
+        if is_item {
+            return None;
+        }
+        match import {
+            ShaderImport::AssetPath(path) => Some(format!("{}.wesl", path.trim_start_matches('/'))),
+            ShaderImport::Custom(module) => {
+                let (source, path) = module.split_once("::")?;
+                Some(format!("{source}://{}.wesl", path.replace("::", "/")))
+            }
+        }
+    }
+
+    /// Remember what the file of `import` declares.
+    fn found(&mut self, import: &ShaderImport, source: &[u8]) {
+        self.seen.push((import.clone(), wesl_declarations(source)));
+    }
+}
+
 define_atomic_id!(ShaderId);
 
 /// Describes whether or not to perform runtime checks on shaders.
@@ -184,8 +253,12 @@ impl Shader {
         asset_server: &AssetServer,
     ) -> Shader {
         let mut shader = Self::from_wesl(source, path);
-        for candidate in shader.wesl_dependency_candidates() {
-            let path = AssetPath::from(candidate);
+        let mut search = WeslFileSearch::default();
+        for import in &shader.imports {
+            let Some(file) = search.file(import) else {
+                continue;
+            };
+            let path = AssetPath::from(file);
             // A package can be supplied by embedded shaders rather than a
             // registered asset source. Only file-backed modules have handles.
             let Ok(source) = asset_server.get_source(path.source()) else {
@@ -198,26 +271,18 @@ impl Shader {
                     Err(_) => continue,
                 },
             };
-            if reader.read(path.path()).await.is_ok() {
-                shader.file_dependencies.push(asset_server.load(path));
+            let mut bytes = Vec::new();
+            let read = async {
+                let mut file = reader.read(path.path()).await.ok()?;
+                file.read_to_end(&mut bytes).await.ok()
+            };
+            if read.await.is_none() {
+                continue;
             }
+            search.found(import, &bytes);
+            shader.file_dependencies.push(asset_server.load(path));
         }
         shader
-    }
-
-    fn wesl_dependency_candidates(&self) -> Vec<String> {
-        self.imports
-            .iter()
-            .filter_map(|import| match import {
-                ShaderImport::AssetPath(path) => {
-                    Some(format!("{}.wesl", path.trim_start_matches('/')))
-                }
-                ShaderImport::Custom(module) => {
-                    let (source, path) = module.split_once("::")?;
-                    Some(format!("{source}://{}.wesl", path.replace("::", "/")))
-                }
-            })
-            .collect()
     }
 
     /// Creates a new Wesl shader.
@@ -357,16 +422,15 @@ impl AssetLoader for ShaderLoader {
         // collect and store file dependencies
         match ext.as_str() {
             "wesl" => {
-                let candidates = shader.wesl_dependency_candidates();
-                for file_path in candidates {
-                    if load_context
-                        .read_asset_bytes(AssetPath::from(file_path.clone()))
-                        .await
-                        .is_ok()
-                    {
-                        shader
-                            .file_dependencies
-                            .push(load_context.load(AssetPath::from(file_path)));
+                let mut search = WeslFileSearch::default();
+                for import in &shader.imports {
+                    let Some(file) = search.file(import) else {
+                        continue;
+                    };
+                    let path = AssetPath::from(file);
+                    if let Ok(bytes) = load_context.read_asset_bytes(path.clone()).await {
+                        search.found(import, &bytes);
+                        shader.file_dependencies.push(load_context.load(path));
                     }
                 }
             }
@@ -534,6 +598,32 @@ mod tests {
         let id = bevy_asset::AssetId::default();
         cache.set_shader(id, shader);
         assert!(cache.get(0, id, &[]).unwrap().contains("0.75"));
+    }
+
+    #[test]
+    fn an_item_of_a_module_is_not_looked_for_as_a_file() {
+        let shader = Shader::from_wesl(
+            "import super::noise::{hash, waves::sine};",
+            "shaders/root.wesl",
+        );
+        let mut search = WeslFileSearch::default();
+        let mut files = Vec::new();
+        for import in &shader.imports {
+            if let Some(file) = search.file(import) {
+                if file == "shaders/noise.wesl" {
+                    search.found(import, b"@if(fast) fn hash() {}");
+                }
+                files.push(file);
+            }
+        }
+        assert_eq!(
+            files,
+            [
+                "shaders/noise.wesl",
+                "shaders/noise/waves.wesl",
+                "shaders/noise/waves/sine.wesl",
+            ]
+        );
     }
 
     #[test]
