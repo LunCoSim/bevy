@@ -3356,7 +3356,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     // A tile shares its texture layer, so the pass can't clear the attachment.
     let prepare = match (&copy, tile) {
         _ if IS_LATE => None,
-        (Some(_), _) => Some(retained.pipelines().copy),
+        (Some(_), _) => retained.pipelines().copy,
         (None, Some(_)) => Some(retained.pipelines().clear),
         (None, None) => None,
     };

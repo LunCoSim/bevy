@@ -262,10 +262,17 @@ pub(crate) enum ShadowMapDrawing {
 pub(crate) struct ShadowTilePipelines {
     /// Clears it.
     pub(crate) clear: CachedRenderPipelineId,
-    /// Fills it with a copy of the casters at rest.
-    pub(crate) copy: CachedRenderPipelineId,
+    /// Fills it with a copy of the casters at rest, where [`COPIES_SUPPORTED`].
+    pub(crate) copy: Option<CachedRenderPipelineId>,
     layout: BindGroupLayoutDescriptor,
 }
+
+/// WebGL 2 can't read a depth texture without a comparison.
+const COPIES_SUPPORTED: bool = !cfg!(all(
+    feature = "webgl",
+    target_arch = "wasm32",
+    not(feature = "webgpu")
+));
 
 /// A copy of the map of a spot light that holds only the casters at rest.
 #[derive(Clone)]
@@ -558,7 +565,7 @@ impl RetainedShadowMaps {
     ) -> Option<bool> {
         let casters = self.casters.get(&view.retained_view_entity)?;
         let at_rest = casters.at_rest.as_ref().filter(|rest| rest.want_copy)?;
-        pipeline_cache.get_render_pipeline(self.pipelines.as_ref()?.copy)?;
+        pipeline_cache.get_render_pipeline(self.pipelines.as_ref()?.copy?)?;
         let contents = ShadowMapContents::Drawn {
             view: view.retained_view_entity,
             casters: at_rest.revision,
@@ -801,13 +808,7 @@ pub fn note_shadow_casters(
     for copy in retained.copies.get_mut().unwrap().values_mut() {
         copy.idle += 1;
     }
-    let copies_allowed = spot_maps.copy_resting_casters
-        // WebGL 2 can't read a depth texture without a comparison.
-        && !cfg!(all(
-            feature = "webgl",
-            target_arch = "wasm32",
-            not(feature = "webgpu")
-        ));
+    let copies_allowed = spot_maps.copy_resting_casters && COPIES_SUPPORTED;
 
     for (view, occlusion_culling, light) in &views {
         let Some(phase) = phases.get(&view.retained_view_entity) else {
@@ -928,7 +929,7 @@ impl ShadowTilePipelines {
         };
         Self {
             clear: pipeline_cache.queue_render_pipeline(clear),
-            copy: pipeline_cache.queue_render_pipeline(copy),
+            copy: COPIES_SUPPORTED.then(|| pipeline_cache.queue_render_pipeline(copy)),
             layout,
         }
     }
