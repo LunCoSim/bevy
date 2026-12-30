@@ -1083,6 +1083,24 @@ fn retain_shadow_array<'a>(
     slot.as_ref().unwrap()
 }
 
+/// The extent of a shadow map array with `layers` layers of `size` texels a side.
+///
+/// The view bind group needs a texture even when no light casts a shadow. That
+/// texture is never drawn or sampled, so it has the smallest size and only the
+/// `least_layers` that its view dimension asks for.
+fn shadow_array_extent(size: u32, layers: u32, least_layers: u32) -> Extent3d {
+    let (size, layers) = if layers == 0 {
+        (1, least_layers)
+    } else {
+        (size, layers)
+    };
+    Extent3d {
+        width: size,
+        height: size,
+        depth_or_array_layers: layers,
+    }
+}
+
 /// A layer of a shadow map texture.
 ///
 /// A shadow view of a point or spot light lives across frames, but must still
@@ -1681,11 +1699,11 @@ pub fn prepare_lights(
         &mut allocations.point,
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: point_light_shadow_map.size as u32,
-                height: point_light_shadow_map.size as u32,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
-            },
+            size: shadow_array_extent(
+                point_light_shadow_map.size as u32,
+                point_light_shadow_maps_count as u32 * 6,
+                6,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1727,13 +1745,11 @@ pub fn prepare_lights(
         &mut allocations.directional,
         &render_device,
         TextureDescriptor {
-            size: Extent3d {
-                width: directional_shadow_map_size,
-                height: directional_shadow_map_size,
-                depth_or_array_layers: (num_directional_cascades_enabled as u32
-                    + spot_shadow_layout.pages())
-                .max(1),
-            },
+            size: shadow_array_extent(
+                directional_shadow_map_size,
+                num_directional_cascades_enabled as u32 + spot_shadow_layout.pages(),
+                1,
+            ),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -3523,6 +3539,23 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod shadow_array_extent_tests {
+    use super::shadow_array_extent;
+
+    #[test]
+    fn a_shadow_array_without_layers_has_the_smallest_size() {
+        let extent = |size, layers, least| {
+            let extent = shadow_array_extent(size, layers, least);
+            (extent.width, extent.height, extent.depth_or_array_layers)
+        };
+        assert_eq!(extent(2048, 0, 6), (1, 1, 6));
+        assert_eq!(extent(4096, 0, 1), (1, 1, 1));
+        assert_eq!(extent(2048, 12, 6), (2048, 2048, 12));
+        assert_eq!(extent(4096, 5, 1), (4096, 4096, 5));
     }
 }
 
