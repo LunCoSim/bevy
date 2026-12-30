@@ -1,13 +1,94 @@
+use super::{EnlargePipeline, ViewEnlargePipeline};
 use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
-use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
+use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig, Viewport};
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
+    render_resource::{
+        BindGroup, BindGroupEntries, LoadOp, Operations, PipelineCache, RenderPassColorAttachment,
+        RenderPassDescriptor, StoreOp, TextureViewId,
+    },
     renderer::{RenderContext, ViewQuery},
     view::ViewTarget,
 };
+
+/// The viewport of a camera in its target.
+fn finished_viewport(camera: &ExtractedCamera) -> Option<&Viewport> {
+    match &camera.enlarged {
+        Some(enlarged) => enlarged.viewport.as_ref(),
+        None => camera.viewport.as_ref(),
+    }
+}
+
+/// Enlarges the finished picture of a camera with a
+/// [`CameraPictureScale`](bevy_camera::CameraPictureScale) into the full-size
+/// main texture of its target.
+pub fn enlarge_picture(
+    view: ViewQuery<(&ViewTarget, &ViewEnlargePipeline, &ExtractedCamera)>,
+    pipeline_cache: Res<PipelineCache>,
+    enlarge_pipeline: Res<EnlargePipeline>,
+    mut cache: Local<UpscalingBindGroupCache>,
+    mut ctx: RenderContext,
+) {
+    let (target, pipeline, camera) = view.into_inner();
+    let (Some(enlarged), Some(pipeline)) = (
+        target.enlarged_texture_view(),
+        pipeline_cache.get_render_pipeline(pipeline.0),
+    ) else {
+        return;
+    };
+    let picture = target.main_texture_view();
+    let bind_group = match &mut cache.cached {
+        Some((id, bind_group)) if picture.id() == *id => bind_group,
+        cached => {
+            let bind_group = ctx.render_device().create_bind_group(
+                None,
+                &pipeline_cache.get_bind_group_layout(&enlarge_pipeline.layout),
+                &BindGroupEntries::sequential((picture, &enlarge_pipeline.sampler)),
+            );
+            &mut cached.insert((picture.id(), bind_group)).1
+        }
+    };
+
+    let viewport = finished_viewport(camera);
+    // What cameras below drew stays outside the viewport.
+    let load = match viewport {
+        Some(_) => LoadOp::Load,
+        None => LoadOp::Clear(Default::default()),
+    };
+    let pass_descriptor = RenderPassDescriptor {
+        label: Some("enlarge_picture"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: enlarged,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load,
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    };
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "enlarge_picture");
+    {
+        let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        if let Some(viewport) = viewport {
+            let size = viewport.physical_size;
+            let position = viewport.physical_position;
+            render_pass.set_scissor_rect(position.x, position.y, size.x, size.y);
+        }
+        render_pass.set_pipeline(pipeline);
+        render_pass.set_bind_group(0, bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+    time_span.end(ctx.command_encoder());
+}
 
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
@@ -44,7 +125,7 @@ pub fn upscaling(
     let converted_clear_color = clear_color.map(Into::into);
 
     // texture to be upscaled to the output texture
-    let main_texture_view = target.main_texture_view();
+    let main_texture_view = target.finished_texture_view();
 
     let bind_group = match &mut cache.cached {
         Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
@@ -89,7 +170,7 @@ pub fn upscaling(
         let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
 
         if let Some(camera) = camera
-            && let Some(viewport) = &camera.viewport
+            && let Some(viewport) = finished_viewport(camera)
         {
             let size = viewport.physical_size;
             let position = viewport.physical_position;

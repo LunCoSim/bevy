@@ -20,7 +20,7 @@ pub use main_transparent_pass_2d_node::*;
 
 use crate::schedule::Core2d;
 use crate::tonemapping::{tonemapping, DebandDither, Tonemapping};
-use crate::upscaling::upscaling;
+use crate::upscaling::{enlarge_picture, upscaling};
 use crate::Core2dSystems;
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
@@ -85,7 +85,9 @@ impl Plugin for Core2dPlugin {
                         .chain()
                         .in_set(Core2dSystems::MainPass),
                     tonemapping.in_set(Core2dSystems::PostProcess),
-                    upscaling.after(Core2dSystems::PostProcess),
+                    (enlarge_picture, upscaling)
+                        .chain()
+                        .after(Core2dSystems::PostProcess),
                 ),
             );
     }

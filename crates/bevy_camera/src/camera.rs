@@ -144,6 +144,29 @@ impl Viewport {
 #[reflect(Component)]
 pub struct MainPassResolutionOverride(pub UVec2);
 
+/// The share of its target's pixels per side that a camera draws, above 0 and up to 1.
+///
+/// The camera draws its whole picture, post processing included, in smaller
+/// textures of its own. The finished picture is enlarged into the main texture
+/// of the target, where cameras with a higher order draw over it in full
+/// resolution. The sizes that [`Camera`] reports stay those of the target.
+///
+/// Such a camera covers its viewport: what cameras with a lower order drew
+/// there is replaced.
+#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Component, Clone, Debug, PartialEq)]
+pub struct CameraPictureScale(pub f32);
+
+impl CameraPictureScale {
+    /// The scaled size of a picture, at least one pixel per side.
+    pub fn scale(&self, size: UVec2) -> UVec2 {
+        (size.as_vec2() * self.0)
+            .round()
+            .as_uvec2()
+            .clamp(UVec2::ONE, size.max(UVec2::ONE))
+    }
+}
+
 /// Settings to define a camera sub view.
 ///
 /// When [`Camera::sub_camera_view`] is `Some`, only the sub-section of the

@@ -35,7 +35,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_extract_macros::ExtractComponent;
 use bevy_image::ToExtents;
-use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
+use bevy_math::{mat3, vec2, vec3, Mat3, Mat4, UVec2, UVec4, Vec2, Vec3, Vec4, Vec4Swizzles};
 use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::components::GlobalTransform;
@@ -788,6 +788,9 @@ pub struct ViewTarget {
     /// 0 represents `main_textures.a`, 1 represents `main_textures.b`
     /// This is shared across view targets with the same render target
     main_texture: Arc<AtomicUsize>,
+    /// The full-size main textures that take the enlarged picture of a camera
+    /// with a [`CameraPictureScale`](bevy_camera::CameraPictureScale).
+    enlarged: Option<MainTextures>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
 }
@@ -993,6 +996,34 @@ impl ViewTarget {
     #[inline]
     pub fn main_texture_format(&self) -> TextureFormat {
         self.main_texture_format
+    }
+
+    /// The current full-size main texture, when this view draws a smaller
+    /// picture that has to be enlarged into it.
+    pub fn enlarged_texture_view(&self) -> Option<&TextureView> {
+        self.enlarged.as_ref().map(|textures| {
+            if textures.main_texture.load(Ordering::SeqCst) == 0 {
+                &textures.a.default_view
+            } else {
+                &textures.b.default_view
+            }
+        })
+    }
+
+    /// The texture that holds the finished picture of this view, together with
+    /// what the other views that share it drew.
+    pub fn finished_texture_view(&self) -> &TextureView {
+        self.enlarged_texture_view()
+            .unwrap_or_else(|| self.main_texture_view())
+    }
+
+    /// Whether both views leave their finished picture in the same texture.
+    pub fn shares_finished_texture(&self, other: &Self) -> bool {
+        let finished = |target: &Self| match &target.enlarged {
+            Some(textures) => Arc::as_ptr(&textures.main_texture),
+            None => Arc::as_ptr(&target.main_texture),
+        };
+        finished(self) == finished(other)
     }
 
     /// The final texture this view will render to.
@@ -1324,6 +1355,82 @@ struct MainTargetTextures {
     main_texture: Arc<AtomicUsize>,
 }
 
+/// The textures behind the main texture of the views that share it.
+#[derive(Clone)]
+struct MainTextures {
+    a: CachedTexture,
+    b: CachedTexture,
+    sampled: Option<CachedTexture>,
+    /// See [`MainTargetTextures::main_texture`].
+    main_texture: Arc<AtomicUsize>,
+}
+
+impl MainTextures {
+    fn prepare(
+        key: &MainTextureKey,
+        render_device: &RenderDevice,
+        texture_cache: &mut TextureCache,
+        main_texture_atomics: &mut HashMap<MainTextureKey, Weak<AtomicUsize>>,
+    ) -> Self {
+        let (_, usage, format, msaa, size) = key;
+        let mut texture = |label, sample_count, usage| {
+            texture_cache.get(
+                render_device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size: size.to_extents(),
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: TextureDimension::D2,
+                    format: *format,
+                    usage,
+                    view_formats: match format {
+                        TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
+                        TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
+                        _ => &[],
+                    },
+                },
+            )
+        };
+        // re-use the same atomics frame to frame for views with the same main texture
+        // to ensure post process writes persist through msaa writeback
+        let main_texture = match main_texture_atomics.entry(key.clone()) {
+            Entry::Occupied(e) => e
+                .get()
+                .upgrade()
+                .expect("dead weaks were pruned at top of system"),
+            Entry::Vacant(e) => {
+                let arc = Arc::new(AtomicUsize::new(0));
+                e.insert(Arc::downgrade(&arc));
+                arc
+            }
+        };
+        Self {
+            a: texture("main_texture_a", 1, *usage),
+            b: texture("main_texture_b", 1, *usage),
+            sampled: (msaa.samples() > 1).then(|| {
+                texture(
+                    "main_texture_sampled",
+                    msaa.samples(),
+                    TextureUsages::RENDER_ATTACHMENT,
+                )
+            }),
+            main_texture,
+        }
+    }
+
+    fn attachments(&self, clear_color: Option<WgpuColor>) -> MainTargetTextures {
+        let attachment = |texture: &CachedTexture| {
+            ColorAttachment::new(texture.clone(), self.sampled.clone(), None, clear_color)
+        };
+        MainTargetTextures {
+            a: attachment(&self.a),
+            b: attachment(&self.b),
+            main_texture: self.main_texture.clone(),
+        }
+    }
+}
+
 /// Prepares the view target [`OutputColorAttachment`] for each view in the current frame.
 pub fn prepare_view_attachments(
     images: Res<RenderAssets<GpuImage>>,
@@ -1386,6 +1493,7 @@ type MainTextureKey = (
     TextureUsages,
     TextureFormat,
     Msaa,
+    UVec2,
 );
 
 fn main_texture_key(
@@ -1393,12 +1501,14 @@ fn main_texture_key(
     view: &ExtractedView,
     texture_usage: &CameraMainTextureUsages,
     msaa: Msaa,
+    size: UVec2,
 ) -> MainTextureKey {
     (
         camera.target.clone(),
         texture_usage.0,
         view.target_format,
         msaa,
+        size,
     )
 }
 
@@ -1458,80 +1568,30 @@ pub fn prepare_view_targets(
                 Some(CompositingSpace::Linear) | None => LinearRgba::from(color).into(),
             });
 
-        let key = main_texture_key(camera, view, texture_usage, *msaa);
-        let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
-            let descriptor = TextureDescriptor {
-                label: None,
-                size: target_size.to_extents(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: main_texture_format,
-                usage: texture_usage.0,
-                view_formats: match main_texture_format {
-                    TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
-                    TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
-                    _ => &[],
-                },
-            };
-            let a = texture_cache.get(
-                &render_device,
-                TextureDescriptor {
-                    label: Some("main_texture_a"),
-                    ..descriptor
-                },
-            );
-            let b = texture_cache.get(
-                &render_device,
-                TextureDescriptor {
-                    label: Some("main_texture_b"),
-                    ..descriptor
-                },
-            );
-            let sampled = if msaa.samples() > 1 {
-                let sampled = texture_cache.get(
-                    &render_device,
-                    TextureDescriptor {
-                        label: Some("main_texture_sampled"),
-                        size: target_size.to_extents(),
-                        mip_level_count: 1,
-                        sample_count: msaa.samples(),
-                        dimension: TextureDimension::D2,
-                        format: main_texture_format,
-                        usage: TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: descriptor.view_formats,
-                    },
-                );
-                Some(sampled)
-            } else {
-                None
-            };
-            // re-use the same atomics frame to frame for views with the same main texture
-            // to ensure post process writes persist through msaa writeback
-            let main_texture = match main_texture_atomics.entry(key) {
-                Entry::Occupied(e) => e
-                    .get()
-                    .upgrade()
-                    .expect("dead weaks were pruned at top of system"),
-                Entry::Vacant(e) => {
-                    let arc = Arc::new(AtomicUsize::new(0));
-                    e.insert(Arc::downgrade(&arc));
-                    arc
-                }
-            };
-            (a, b, sampled, main_texture)
-        });
-
-        let main_textures = MainTargetTextures {
-            a: ColorAttachment::new(a.clone(), sampled.clone(), None, converted_clear_color),
-            b: ColorAttachment::new(b.clone(), sampled.clone(), None, converted_clear_color),
-            main_texture: main_texture.clone(),
+        let mut textures_of = |size: UVec2| {
+            textures
+                .entry(main_texture_key(camera, view, texture_usage, *msaa, size))
+                .or_insert_with_key(|key| {
+                    MainTextures::prepare(
+                        key,
+                        &render_device,
+                        &mut texture_cache,
+                        &mut main_texture_atomics,
+                    )
+                })
+                .clone()
         };
+        let main_textures = textures_of(target_size).attachments(converted_clear_color);
+        let enlarged = camera
+            .enlarged
+            .as_ref()
+            .map(|enlarged| textures_of(enlarged.target_size));
 
         commands.entity(entity).insert(ViewTarget {
             main_texture: main_textures.main_texture.clone(),
             main_textures,
             main_texture_format,
+            enlarged,
             out_texture: out_attachment.cloned(),
         });
     }

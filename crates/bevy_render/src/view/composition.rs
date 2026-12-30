@@ -95,7 +95,13 @@ pub fn resolve_composition_spaces(
         .map(
             |(entity, camera, view, texture_usage, msaa, is_camera_2d, resolved)| {
                 (
-                    main_texture_key(camera, view, texture_usage, *msaa),
+                    main_texture_key(
+                        camera,
+                        view,
+                        texture_usage,
+                        *msaa,
+                        camera.physical_target_size.unwrap_or_default(),
+                    ),
                     SpaceInput {
                         entity,
                         sorted_index: camera.sorted_camera_index_for_target,

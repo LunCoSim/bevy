@@ -23,9 +23,10 @@ use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_camera::{
     primitives::Frustum,
     visibility::{self, RenderLayers, VisibleEntities},
-    Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
-    ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
-    MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo, Viewport,
+    Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraPictureScale,
+    CameraUpdateSystems, ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr,
+    ManualTextureViewHandle, MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget,
+    RenderTargetInfo, Viewport,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -468,6 +469,16 @@ pub struct ExtractedCamera {
     pub sorted_camera_index_for_target: usize,
     pub exposure: f32,
     pub hdr: bool,
+    /// How the picture reaches the target, for a camera that draws a smaller
+    /// one ([`CameraPictureScale`]). The sizes above are those of the small one.
+    pub enlarged: Option<EnlargedPicture>,
+}
+
+/// The place of an enlarged picture in the target, in physical pixels.
+#[derive(Clone, Debug)]
+pub struct EnlargedPicture {
+    pub target_size: UVec2,
+    pub viewport: Option<Viewport>,
 }
 
 pub fn extract_cameras(
@@ -493,6 +504,7 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Option<&CameraPictureScale>,
             ),
         )>,
     >,
@@ -540,6 +552,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            picture_scale,
         ),
     ) in query.iter()
     {
@@ -571,6 +584,29 @@ pub fn extract_cameras(
                     .remove::<ExtractedCameraComponents>();
                 continue;
             }
+
+            let mut viewport = camera.viewport.clone();
+            let (mut viewport_origin, mut viewport_size, mut target_size) =
+                (viewport_origin, viewport_size, target_size);
+            let enlarged = picture_scale
+                .filter(|scale| scale.0 > 0.0 && scale.0 < 1.0)
+                .map(|scale| {
+                    let enlarged = EnlargedPicture {
+                        target_size,
+                        viewport: viewport.clone(),
+                    };
+                    target_size = scale.scale(target_size);
+                    viewport_size = scale.scale(viewport_size);
+                    viewport_origin = (viewport_origin.as_vec2() * scale.0)
+                        .round()
+                        .as_uvec2()
+                        .min(target_size - viewport_size);
+                    if let Some(viewport) = &mut viewport {
+                        viewport.physical_position = viewport_origin;
+                        viewport.physical_size = viewport_size;
+                    }
+                    enlarged
+                });
 
             let mut render_visible_entities_cpu_culling =
                 match existing_render_visible_entities_cpu_culling.get_mut(render_entity) {
@@ -629,7 +665,7 @@ pub fn extract_cameras(
             commands.insert((
                 ExtractedCamera {
                     target,
-                    viewport: camera.viewport.clone(),
+                    viewport,
                     physical_viewport_size: Some(viewport_size),
                     physical_target_size: Some(target_size),
                     schedule: camera_render_graph.0,
@@ -643,6 +679,7 @@ pub fn extract_cameras(
                         .map(Exposure::exposure)
                         .unwrap_or_else(|| Exposure::default().exposure()),
                     hdr,
+                    enlarged,
                 },
                 ResolvedCompositingSpace(compositing_space.copied()),
                 ExtractedView {
@@ -1195,6 +1232,7 @@ mod tests {
             sorted_camera_index_for_target: 0,
             exposure: 1.0,
             hdr,
+            enlarged: None,
         }
     }
 

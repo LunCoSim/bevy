@@ -79,7 +79,7 @@ use crate::deferred::copy_lighting_id::copy_deferred_lighting_id;
 use crate::deferred::node::{early_deferred_prepass, late_deferred_prepass};
 use crate::prepass::node::{early_prepass, late_prepass};
 use crate::tonemapping::tonemapping;
-use crate::upscaling::upscaling;
+use crate::upscaling::{enlarge_picture, upscaling};
 use crate::{
     deferred::{
         AlphaMask3dDeferred, Opaque3dDeferred, DEFERRED_LIGHTING_PASS_ID_FORMAT,
@@ -163,7 +163,9 @@ impl Plugin for Core3dPlugin {
                         .chain()
                         .in_set(Core3dSystems::MainPass),
                     tonemapping.in_set(Core3dSystems::PostProcess),
-                    upscaling.after(Core3dSystems::PostProcess),
+                    (enlarge_picture, upscaling)
+                        .chain()
+                        .after(Core3dSystems::PostProcess),
                 ),
             );
     }
