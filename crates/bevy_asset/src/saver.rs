@@ -575,7 +575,7 @@ pub enum SaveAssetError {
     SaverError(Arc<BevyError>),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ron"))]
 pub(crate) mod tests {
     use alloc::{string::ToString, vec, vec::Vec};
     use bevy_reflect::TypePath;

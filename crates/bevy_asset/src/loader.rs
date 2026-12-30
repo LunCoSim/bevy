@@ -1,7 +1,10 @@
 use crate::{
     io::{AssetReaderError, MissingAssetSourceError, MissingProcessedAssetReaderError, Reader},
     loader_builders::NestedLoadBuilder,
-    meta::{AssetHash, AssetMeta, AssetMetaDyn, ProcessedInfo, ProcessedInfoMinimal, Settings},
+    meta::{
+        from_meta_bytes, AssetHash, AssetMeta, AssetMetaDyn, MetaFormatError, ProcessedInfo,
+        ProcessedInfoMinimal, Settings,
+    },
     path::AssetPath,
     Asset, AssetIndex, AssetLoadError, AssetServer, AssetServerMode, Assets, ErasedAssetIndex,
     Handle, UntypedAssetId, UntypedHandle,
@@ -17,7 +20,6 @@ use core::{
     convert::Infallible,
 };
 use downcast_rs::{impl_downcast, Downcast};
-use ron::error::SpannedError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -365,10 +367,10 @@ pub enum LoadDirectError {
 pub enum DeserializeMetaError {
     /// Failed to deserialize the asset metadata.
     #[error("Failed to deserialize asset meta: {0:?}")]
-    DeserializeSettings(#[from] SpannedError),
+    DeserializeSettings(#[from] MetaFormatError),
     /// Failed to deserialize the minimal asset metadata.
     #[error("Failed to deserialize minimal asset meta: {0:?}")]
-    DeserializeMinimal(SpannedError),
+    DeserializeMinimal(MetaFormatError),
 }
 
 /// A context that provides access to assets in [`AssetLoader`]s, tracks dependencies, and collects asset load state.
@@ -595,8 +597,8 @@ impl<'a> LoadContext<'a> {
             // NOTE: ensure meta is read while the asset bytes reader is still active to ensure transactionality
             // See `ProcessorGatedReader` for more info
             let meta_bytes = asset_reader.read_meta_bytes(path.path()).await?;
-            let minimal: ProcessedInfoMinimal = ron::de::from_bytes(&meta_bytes)
-                .map_err(DeserializeMetaError::DeserializeMinimal)?;
+            let minimal: ProcessedInfoMinimal =
+                from_meta_bytes(&meta_bytes).map_err(DeserializeMetaError::DeserializeMinimal)?;
             let processed_info = minimal
                 .processed_info
                 .ok_or(ReadAssetBytesError::MissingAssetHash)?;

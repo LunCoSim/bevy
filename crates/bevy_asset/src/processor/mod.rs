@@ -44,6 +44,8 @@ use async_lock::RwLockReadGuardArc;
 pub use log::*;
 pub use process::*;
 
+#[cfg(feature = "ron")]
+use crate::WriteDefaultMetaError;
 use crate::{
     io::{
         AssetReaderError, AssetSource, AssetSourceBuilders, AssetSourceEvent, AssetSourceId,
@@ -54,7 +56,7 @@ use crate::{
         AssetMetaDyn, AssetMetaMinimal, ProcessedInfo, ProcessedInfoMinimal,
     },
     AssetLoadError, AssetMetaCheck, AssetPath, AssetServer, AssetServerMode, DeserializeMetaError,
-    MissingAssetLoaderForExtensionError, UnapprovedPathMode, WriteDefaultMetaError,
+    MissingAssetLoaderForExtensionError, UnapprovedPathMode,
 };
 use alloc::{borrow::ToOwned, boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use bevy_ecs::prelude::*;
@@ -157,10 +159,18 @@ enum ShortTypeProcessorEntry {
 
 impl AssetProcessor {
     /// Creates a new [`AssetProcessor`] instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics without the `ron` feature, because a processor reads and writes `.meta` files.
     pub fn new(
         sources: &mut AssetSourceBuilders,
         watch_processed: bool,
     ) -> (Self, Arc<AssetSources>) {
+        assert!(
+            cfg!(feature = "ron"),
+            "the asset processor needs the `ron` feature of `bevy_asset`"
+        );
         let state = Arc::new(ProcessingState::new());
         let mut sources = sources.build_sources(true, watch_processed);
         sources.gate_on_processor(state.clone());
@@ -430,6 +440,7 @@ impl AssetProcessor {
     ///
     /// Note if there is already a meta file for `path`, this function returns
     /// `Err(WriteDefaultMetaError::MetaAlreadyExists)`.
+    #[cfg(feature = "ron")]
     pub async fn write_default_meta_file_for_path(
         &self,
         path: impl Into<AssetPath<'_>>,
@@ -921,7 +932,8 @@ impl AssetProcessor {
                 if let Some(info) = asset_infos.get_mut(&asset_path) {
                     match processed_reader.read_meta_bytes(asset_path.path()).await {
                         Ok(meta_bytes) => {
-                            match ron::de::from_bytes::<ProcessedInfoMinimal>(&meta_bytes) {
+                            match crate::meta::from_meta_bytes::<ProcessedInfoMinimal>(&meta_bytes)
+                            {
                                 Ok(minimal) => {
                                     trace!(
                                         "Populated processed info for asset {asset_path} {:?}",
@@ -1052,9 +1064,12 @@ impl AssetProcessor {
 
         let (mut source_meta, meta_bytes, processor) = match reader.read_meta_bytes(path).await {
             Ok(meta_bytes) => {
-                let minimal: AssetMetaMinimal = ron::de::from_bytes(&meta_bytes).map_err(|e| {
-                    ProcessError::DeserializeMetaError(DeserializeMetaError::DeserializeMinimal(e))
-                })?;
+                let minimal: AssetMetaMinimal =
+                    crate::meta::from_meta_bytes(&meta_bytes).map_err(|e| {
+                        ProcessError::DeserializeMetaError(
+                            DeserializeMetaError::DeserializeMinimal(e),
+                        )
+                    })?;
                 let (meta, processor) = match minimal.asset {
                     AssetActionMinimal::Load { loader } => {
                         let loader = server.get_asset_loader_with_type_name(&loader).await?;
@@ -1867,5 +1882,5 @@ impl From<GetProcessorError> for ProcessError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ron"))]
 mod tests;

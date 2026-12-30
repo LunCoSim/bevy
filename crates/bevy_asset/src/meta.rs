@@ -20,8 +20,9 @@ use crate::{
     Asset, AssetPath, DeserializeMetaError, VisitAssetDependencies,
 };
 use downcast_rs::{impl_downcast, Downcast};
-use ron::ser::PrettyConfig;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(not(feature = "ron"))]
+use thiserror::Error;
 use tracing::error;
 
 /// The version of the metadata format being used.
@@ -30,6 +31,28 @@ use tracing::error;
 /// This constant will be updated whenever a breaking change is made to the format.
 pub const META_FORMAT_VERSION: &str = "1.0";
 pub type MetaTransform = Box<dyn Fn(&mut dyn AssetMetaDyn) + Send + Sync>;
+
+/// Why the text of a `.meta` file could not be read.
+#[cfg(feature = "ron")]
+pub type MetaFormatError = ron::error::SpannedError;
+
+/// Why the text of a `.meta` file could not be read: this build has no RON support.
+#[cfg(not(feature = "ron"))]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[error("this build cannot read `.meta` files: enable the `ron` feature of `bevy_asset`")]
+pub struct MetaFormatError;
+
+/// Reads a value from the text of a `.meta` file.
+#[cfg(feature = "ron")]
+pub(crate) fn from_meta_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MetaFormatError> {
+    ron::de::from_bytes(bytes)
+}
+
+/// Reads a value from the text of a `.meta` file.
+#[cfg(not(feature = "ron"))]
+pub(crate) fn from_meta_bytes<T: DeserializeOwned>(_bytes: &[u8]) -> Result<T, MetaFormatError> {
+    Err(MetaFormatError)
+}
 
 /// Asset metadata that informs how an [`Asset`] should be handled by the asset system.
 ///
@@ -61,7 +84,7 @@ impl<L: AssetLoader, P: Process> AssetMeta<L, P> {
 
     /// Deserializes the given serialized byte representation of the asset meta.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, DeserializeMetaError> {
-        Ok(ron::de::from_bytes(bytes)?)
+        Ok(from_meta_bytes(bytes)?)
     }
 }
 
@@ -155,7 +178,7 @@ pub trait AssetMetaDyn: Downcast + Send + Sync {
     fn loader_settings_mut(&mut self) -> Option<&mut dyn Settings>;
     /// Returns a reference to the [`Process`] settings, if they exist.
     fn process_settings(&self) -> Option<&dyn Settings>;
-    /// Serializes the internal [`AssetMeta`].
+    /// Serializes the internal [`AssetMeta`]. Panics without the `ron` feature.
     fn serialize(&self) -> Vec<u8>;
     /// Returns a reference to the [`ProcessedInfo`] if it exists.
     fn processed_info(&self) -> &Option<ProcessedInfo>;
@@ -185,15 +208,20 @@ impl<L: AssetLoader, P: Process> AssetMetaDyn for AssetMeta<L, P> {
             None
         }
     }
+    #[cfg(feature = "ron")]
     fn serialize(&self) -> Vec<u8> {
         ron::ser::to_string_pretty(
             &self,
             // This defaults to \r\n on Windows, so hard-code it to \n so it's consistent for
             // testing.
-            PrettyConfig::default().new_line("\n"),
+            ron::ser::PrettyConfig::default().new_line("\n"),
         )
         .expect("type is convertible to ron")
         .into_bytes()
+    }
+    #[cfg(not(feature = "ron"))]
+    fn serialize(&self) -> Vec<u8> {
+        panic!("this build cannot write `.meta` files: enable the `ron` feature of `bevy_asset`")
     }
     fn processed_info(&self) -> &Option<ProcessedInfo> {
         &self.processed_info
@@ -311,4 +339,20 @@ pub(crate) fn get_full_asset_hash(
         hasher.update(&hash);
     }
     *hasher.finalize().as_bytes()
+}
+
+#[cfg(all(test, not(feature = "ron")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_text_is_refused_without_ron() {
+        let error = AssetMeta::<(), ()>::deserialize(b"(asset: Ignore)")
+            .err()
+            .expect("a build without RON cannot read meta files");
+        assert_eq!(
+            error,
+            DeserializeMetaError::DeserializeSettings(MetaFormatError)
+        );
+    }
 }

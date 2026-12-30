@@ -11,7 +11,7 @@ use bevy_reflect::{PartialReflect, TypePath, TypeRegistry};
 use bevy_ecs::component::ComponentCloneBehavior;
 use bevy_ecs::relationship::RelationshipHookMode;
 
-#[cfg(feature = "serialize")]
+#[cfg(feature = "ron")]
 use {crate::serde::DynamicWorldSerializer, serde::Serialize};
 
 /// A collection of serializable resources and dynamic entities.
@@ -225,14 +225,14 @@ impl DynamicWorld {
     ///
     /// [`WorldAssetLoader`]: crate::WorldAssetLoader
     /// [Rusty Object Notation (RON)]: https://crates.io/crates/ron
-    #[cfg(feature = "serialize")]
+    #[cfg(feature = "ron")]
     pub fn serialize(&self, registry: &TypeRegistry) -> Result<String, ron::Error> {
         serialize_ron(DynamicWorldSerializer::new(self, registry))
     }
 }
 
 /// Serialize a given Rust data structure into rust object notation (ron).
-#[cfg(feature = "serialize")]
+#[cfg(feature = "ron")]
 pub fn serialize_ron<S>(serialize: S) -> Result<String, ron::Error>
 where
     S: Serialize,

@@ -276,7 +276,8 @@ impl<P: Process> ErasedProcessor for P {
     }
 
     fn deserialize_meta(&self, meta: &[u8]) -> Result<Box<dyn AssetMetaDyn>, DeserializeMetaError> {
-        let meta: AssetMeta<(), P> = ron::de::from_bytes(meta)?;
+        let meta: AssetMeta<(), P> =
+            crate::meta::from_meta_bytes(meta).map_err(DeserializeMetaError::from)?;
         Ok(Box::new(meta))
     }
 

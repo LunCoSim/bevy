@@ -727,6 +727,8 @@ pub struct AssetEventSystems;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "ron")]
+    use crate::WriteDefaultMetaError;
     use crate::{
         folder::LoadedFolder,
         handle::Handle,
@@ -740,7 +742,6 @@ mod tests {
         Asset, AssetApp, AssetEvent, AssetId, AssetLoadError, AssetLoadFailedEvent, AssetPath,
         AssetPlugin, AssetServer, Assets, InvalidGenerationError, LoadState, LoadedAsset,
         LoadedUntypedAsset, UnapprovedPathMode, UntypedHandle, VisitAssetDependencies,
-        WriteDefaultMetaError,
     };
     use alloc::{
         boxed::Box,
@@ -3061,6 +3062,7 @@ mod tests {
         str::from_utf8(bytes.value()).unwrap().to_string()
     }
 
+    #[cfg(feature = "ron")]
     #[test]
     fn writes_default_meta_for_loader() {
         let (mut app, source) = create_app();
@@ -3085,6 +3087,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ron")]
     #[test]
     fn write_default_meta_does_not_overwrite() {
         let (mut app, source) = create_app();

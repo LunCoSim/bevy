@@ -4,7 +4,7 @@ use bevy_ecs::{
 };
 use bevy_reflect::{TypePath, TypeRegistryArc};
 
-#[cfg(feature = "serialize")]
+#[cfg(feature = "ron")]
 use {
     crate::{serde::WorldDeserializer, DynamicWorld},
     bevy_asset::{io::Reader, AssetLoader, LoadContext},
@@ -18,8 +18,8 @@ use {
 #[derive(Debug, TypePath)]
 pub struct WorldAssetLoader {
     #[cfg_attr(
-        not(feature = "serialize"),
-        expect(dead_code, reason = "only used with `serialize` feature")
+        not(feature = "ron"),
+        expect(dead_code, reason = "only used with `ron` feature")
     )]
     type_registry: TypeRegistryArc,
 }
@@ -34,7 +34,7 @@ impl FromWorld for WorldAssetLoader {
 }
 
 /// Possible errors that can be produced by [`WorldAssetLoader`]
-#[cfg(feature = "serialize")]
+#[cfg(feature = "ron")]
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorldAssetLoaderError {
@@ -46,7 +46,7 @@ pub enum WorldAssetLoaderError {
     RonSpannedError(#[from] ron::error::SpannedError),
 }
 
-#[cfg(feature = "serialize")]
+#[cfg(feature = "ron")]
 impl AssetLoader for WorldAssetLoader {
     type Asset = DynamicWorld;
     type Settings = ();

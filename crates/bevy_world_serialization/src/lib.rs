@@ -59,7 +59,6 @@ impl Plugin for WorldSerializationPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<DynamicWorld>()
             .init_asset::<WorldAsset>()
-            .init_asset_loader::<WorldAssetLoader>()
             .init_resource::<WorldInstanceSpawner>()
             .add_systems(
                 SpawnScene,
@@ -67,6 +66,9 @@ impl Plugin for WorldSerializationPlugin {
                     .chain()
                     .in_set(SceneSpawnerSystems::WorldInstanceSpawn),
             );
+
+        #[cfg(feature = "ron")]
+        app.init_asset_loader::<WorldAssetLoader>();
 
         // Register component hooks for DynamicWorldRoot
         app.world_mut()

@@ -1415,12 +1415,10 @@ impl AssetServer {
                         .await
                         .map_err(|err| AssetLoadError::AssetReaderError(err.into()))?;
                     // TODO: this isn't fully minimal yet. we only need the loader
-                    let minimal: AssetMetaMinimal =
-                        ron::de::from_bytes(&meta_bytes).map_err(|e| {
-                            AssetLoadError::DeserializeMeta {
-                                path: asset_path.clone_owned(),
-                                error: DeserializeMetaError::DeserializeMinimal(e).into(),
-                            }
+                    let minimal: AssetMetaMinimal = crate::meta::from_meta_bytes(&meta_bytes)
+                        .map_err(|e| AssetLoadError::DeserializeMeta {
+                            path: asset_path.clone_owned(),
+                            error: DeserializeMetaError::DeserializeMinimal(e).into(),
                         })?;
                     let loader_name = match minimal.asset {
                         AssetActionMinimal::Load { loader } => loader,
@@ -1656,6 +1654,7 @@ impl AssetServer {
     /// `Err(WriteDefaultMetaError::MetaAlreadyExists)`.
     ///
     /// [`AssetProcessor::write_default_meta_file_for_path`]:  crate::AssetProcessor::write_default_meta_file_for_path
+    #[cfg(feature = "ron")]
     pub async fn write_default_loader_meta_file_for_path(
         &self,
         path: impl Into<AssetPath<'_>>,
