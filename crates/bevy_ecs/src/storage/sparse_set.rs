@@ -5,10 +5,10 @@ use crate::{
     query::DebugCheckedUnwrap,
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
-use nonmax::{NonMaxU32, NonMaxUsize};
+use nonmax::{NonMaxU16, NonMaxU32, NonMaxUsize};
 
 /// A map from `I` to `V` implemented as a `Vec<Option<V>>`.
 ///
@@ -126,14 +126,6 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     /// Removes all of the values stored within.
     pub fn clear(&mut self) {
         self.values.clear();
-    }
-
-    /// Converts the [`SparseArray`] into an immutable variant.
-    pub(crate) fn into_immutable(self) -> ImmutableSparseArray<I, V> {
-        ImmutableSparseArray {
-            values: self.values.into_boxed_slice(),
-            marker: PhantomData,
-        }
     }
 
     /// Returns an iterator over the non-empty values in the array.
@@ -551,7 +543,11 @@ pub(crate) struct ImmutableSparseSet<I, V: 'static> {
     indices: Box<[I]>,
 
     /// The mapping from keys to dense indexes.
-    sparse: ImmutableSparseArray<I, NonMaxUsize>,
+    ///
+    /// This has an entry for every key up to the largest one, and every archetype and table
+    /// has such a mapping from [`ComponentId`](crate::component::ComponentId), so the
+    /// entries are as small as possible.
+    sparse: ImmutableSparseArray<I, NonMaxU16>,
 }
 
 macro_rules! impl_sparse_set {
@@ -575,7 +571,7 @@ macro_rules! impl_sparse_set {
             pub fn get(&self, index: I) -> Option<&V> {
                 self.sparse.get(index).map(|dense_index| {
                     // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { self.dense.get_unchecked(dense_index.get()) }
+                    unsafe { self.dense.get_unchecked(usize::from(dense_index.get())) }
                 })
             }
 
@@ -586,7 +582,7 @@ macro_rules! impl_sparse_set {
                 let dense = &mut self.dense;
                 self.sparse.get(index).map(move |dense_index| {
                     // SAFETY: if the sparse index points to something in the dense vec, it exists
-                    unsafe { dense.get_unchecked_mut(dense_index.get()) }
+                    unsafe { dense.get_unchecked_mut(usize::from(dense_index.get())) }
                 })
             }
 
@@ -735,11 +731,25 @@ impl<I: SparseSetIndex, V> SparseSet<I, V> {
     }
 
     /// Converts the sparse set into its immutable variant.
+    ///
+    /// # Panics
+    /// - Panics if the set has more than `u16::MAX` elements.
     pub(crate) fn into_immutable(self) -> ImmutableSparseSet<I, V> {
+        let mut sparse = vec![None; self.sparse.values.len()].into_boxed_slice();
+        for (dense_index, index) in self.indices.iter().enumerate() {
+            let dense_index = u16::try_from(dense_index)
+                .ok()
+                .and_then(NonMaxU16::new)
+                .expect("an immutable sparse set can have at most u16::MAX elements");
+            sparse[index.sparse_set_index()] = Some(dense_index);
+        }
         ImmutableSparseSet {
             dense: self.dense.into_boxed_slice(),
             indices: self.indices.into_boxed_slice(),
-            sparse: self.sparse.into_immutable(),
+            sparse: ImmutableSparseArray {
+                values: sparse,
+                marker: PhantomData,
+            },
         }
     }
 }
@@ -860,6 +870,26 @@ mod tests {
 
     #[derive(Debug, Eq, PartialEq)]
     struct Foo(usize);
+
+    #[test]
+    fn immutable_sparse_set_keeps_every_entry() {
+        let mut set = SparseSet::<usize, Foo>::default();
+        for index in [900, 3, 41, 7] {
+            set.insert(index, Foo(index));
+        }
+        set.remove(3);
+
+        let mut set = set.into_immutable();
+        assert_eq!(set.len(), 3);
+        for index in [900, 41, 7] {
+            assert_eq!(set.get(index), Some(&Foo(index)));
+            assert_eq!(set.get_mut(index), Some(&mut Foo(index)));
+        }
+        for index in [0, 3, 901] {
+            assert!(!set.contains(index));
+            assert_eq!(set.get(index), None);
+        }
+    }
 
     #[test]
     fn sparse_set() {
