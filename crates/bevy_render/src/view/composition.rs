@@ -317,6 +317,7 @@ fn resolve_members(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_math::UVec2;
     use wgpu::TextureUsages;
 
     const SRGB: Option<CompositingSpace> = Some(CompositingSpace::Srgb);
@@ -343,6 +344,7 @@ mod tests {
                 TextureUsages::RENDER_ATTACHMENT,
                 TextureFormat::Rgba16Float,
                 msaa,
+                UVec2::ONE,
             ),
             SpaceInput {
                 entity: entity(raw),

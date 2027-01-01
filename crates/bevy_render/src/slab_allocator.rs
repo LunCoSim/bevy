@@ -142,6 +142,14 @@ where
     }
 }
 
+/// The number of free and occupied ranges that one general slab keeps track of.
+///
+/// The allocator reserves and writes 32 bytes for each of them when a slab is
+/// created, whether they are used or not. The allocator's own default of 128 Ki
+/// takes 4 MiB of main memory for every slab, more than most slabs hold. A slab
+/// that runs out of ranges is full, and a new one is created.
+const MAX_ALLOCATIONS_PER_SLAB: u32 = 16 * 1024;
+
 /// Tunable parameters that customize the behavior of the allocator.
 ///
 /// Generally, these parameters adjust the tradeoff between memory fragmentation
@@ -1102,7 +1110,7 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, MAX_ALLOCATIONS_PER_SLAB),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
@@ -1298,6 +1306,31 @@ mod tests {
         assert_eq!(allocator.slab_count(), 1, "the live slab was destroyed");
         assert_eq!(allocator.key_to_slab[&0], slab_id);
         assert!(allocator.slab_allocation_slice(&0, slab_id).is_some());
+    }
+
+    /// A slab that has no range left for another allocation is full, and the
+    /// next allocation goes into a new slab.
+    #[test]
+    fn a_slab_without_free_ranges_is_followed_by_a_new_slab() {
+        let (device, queue) = create_dummy_device();
+        let mut allocator = SlabAllocator::<TestItem>::new();
+        let settings = SlabAllocatorSettings::default();
+        let keys = 0..MAX_ALLOCATIONS_PER_SLAB + 8;
+
+        let mut stage = allocator.stage_allocation();
+        for key in keys.clone() {
+            stage.allocate(&key, 4, TestLayout, &settings);
+        }
+        stage.commit(&device, &queue);
+        for key in keys.clone() {
+            allocator.copy_element_data(&key, 4, |_| {}, &device, &queue);
+        }
+
+        assert_eq!(allocator.slab_count(), 2);
+        for key in keys {
+            let slab_id = allocator.key_to_slab[&key];
+            assert!(allocator.slab_allocation_slice(&key, slab_id).is_some());
+        }
     }
 
     /// Allocates a dedicated slab for each of `keys` through
