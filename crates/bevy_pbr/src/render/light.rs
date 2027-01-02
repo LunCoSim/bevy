@@ -1221,6 +1221,14 @@ pub enum LightEntity {
     },
 }
 
+impl LightEntity {
+    /// Whether a copy of the map can hold the casters at rest, so that the phase has
+    /// to tell them from the moving ones.
+    pub(crate) fn can_keep_resting_casters(&self) -> bool {
+        matches!(self, Self::Spot { .. } | Self::Directional { .. })
+    }
+}
+
 pub fn prepare_lights(
     mut commands: Commands,
     mut texture_allocations: ResMut<ShadowTextureAllocations>,
@@ -2926,7 +2934,8 @@ pub fn queue_shadows(
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
     for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
-        let is_spot = matches!(light_entity, LightEntity::Spot { .. });
+        // The casters at rest of these lights can be kept in a copy of the map.
+        let parts_casters = light_entity.can_keep_resting_casters();
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
@@ -2962,7 +2971,7 @@ pub fn queue_shadows(
         }
 
         // Casters that began to move, or that came to rest, change their batch set.
-        if is_spot && !retained_shadow_maps.reclassified().is_empty() {
+        if parts_casters && !retained_shadow_maps.reclassified().is_empty() {
             for (&render_entity, &main_entity) in visible_entities.iter_visible() {
                 if retained_shadow_maps.reclassified().contains(&main_entity)
                     && shadow_phase.contains(main_entity)
@@ -3034,7 +3043,7 @@ pub fn queue_shadows(
             };
 
             let batch_set_key = ShadowBatchSetKey {
-                moving: is_spot && retained_shadow_maps.is_moving(*main_entity),
+                moving: parts_casters && retained_shadow_maps.is_moving(*main_entity),
                 pipeline: pipeline_id,
                 draw_function,
                 material_bind_group_index,
@@ -3334,8 +3343,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
+    let mut part = None;
     let copy = match drawing {
-        ShadowMapDrawing::OnCopy { draw_copy } => {
+        ShadowMapDrawing::OnCopy {
+            draw_copy,
+            part: changed_part,
+        } => {
+            part = changed_part;
             let Some(copy) = retained.copy(&extracted_light_view.retained_view_entity) else {
                 retained.forget(view_light.layer);
                 return;
@@ -3352,6 +3366,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                if let Some(scissor) = scissor {
+                    render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.z, scissor.w);
+                }
                 if let Err(err) = shadow_phase.render_batch_sets(
                     &mut render_pass,
                     world,
@@ -3385,7 +3402,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
         Some(pipeline) => pipeline,
         None => None,
     };
-    let depth_stencil_attachment = match tile {
+    // The rest of a map of which only a part changes must stay.
+    let depth_stencil_attachment = match tile.or(part) {
         Some(_) => {
             let DepthStencilViews::DepthOnly { depth_view } =
                 &view_light.depth_attachment.depth_stencil_views
@@ -3410,7 +3428,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         let area = tile.as_vec4();
         render_pass.set_viewport(area.x, area.y, area.z, area.w, 0.0, 1.0);
         render_pass.set_scissor_rect(tile.x, tile.y, tile.z, tile.w);
-    } else if let Some(scissor) = scissor {
+    } else if let Some(scissor) = part.or(scissor) {
         render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.z, scissor.w);
     }
     if let Some(pipeline) = prepare {

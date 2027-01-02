@@ -87,6 +87,17 @@ struct RenderVisibilityEntityInfo {
     buffer_index: NonMaxU16,
     /// True if the range is abrupt: i.e. has no crossfade.
     is_abrupt: bool,
+    /// The range as in the GPU buffer.
+    margins: Vec4,
+}
+
+fn margins(range: &VisibilityRange) -> Vec4 {
+    vec4(
+        range.start_margin.start,
+        range.start_margin.end,
+        range.end_margin.start,
+        range.end_margin.end,
+    )
 }
 
 impl Default for RenderVisibilityRanges {
@@ -152,6 +163,7 @@ impl RenderVisibilityRanges {
             RenderVisibilityEntityInfo {
                 buffer_index,
                 is_abrupt: visibility_range.is_abrupt(),
+                margins: margins(visibility_range),
             },
         );
     }
@@ -165,12 +177,7 @@ impl RenderVisibilityRanges {
         }
         let mut ordered = vec![Vec4::ZERO; self.range_to_index.len()];
         for (range, index) in &self.range_to_index {
-            ordered[index.get() as usize] = vec4(
-                range.start_margin.start,
-                range.start_margin.end,
-                range.end_margin.start,
-                range.end_margin.end,
-            );
+            ordered[index.get() as usize] = margins(range);
         }
         self.buffer.clear();
         for value in ordered {
@@ -194,6 +201,12 @@ impl RenderVisibilityRanges {
         self.entities
             .get(&entity)
             .is_some_and(|info| !info.is_abrupt)
+    }
+
+    /// The distances from the camera at which the entity begins to appear, has
+    /// appeared, begins to vanish and has vanished, in that order.
+    pub fn margins(&self, entity: MainEntity) -> Option<Vec4> {
+        self.entities.get(&entity).map(|info| info.margins)
     }
 
     /// Returns a reference to the GPU buffer that stores visibility ranges.

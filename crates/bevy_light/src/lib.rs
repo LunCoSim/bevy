@@ -23,7 +23,7 @@ use bevy_ecs::{
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
-use bevy_math::{DMat4, DVec2, DVec4, UVec2, Vec3A, Vec4};
+use bevy_math::{DMat4, DVec2, DVec4, URect, UVec2, Vec3A, Vec4};
 use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_shape::ViewFrustum;
@@ -56,7 +56,7 @@ mod volumetric;
 pub use volumetric::{FogVolume, VolumetricFog, VolumetricLight};
 pub mod cascade;
 use cascade::{build_directional_light_cascades, Cascade};
-pub use cascade::{CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades};
+pub use cascade::{CascadeRest, CascadeShadowConfig, CascadeShadowConfigBuilder, Cascades};
 mod point_light;
 pub use point_light::{
     update_point_light_frusta, PointLight, PointLightShadowMap, PointLightTexture,
@@ -176,6 +176,7 @@ impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GlobalAmbientLight>()
             .init_resource::<DirectionalLightShadowMap>()
+            .init_resource::<CascadeRest>()
             .init_resource::<PointLightShadowMap>()
             .init_resource::<ShadowCasterTable>()
             .init_resource::<DirectionalShadowCasterPublication>()
@@ -590,6 +591,7 @@ pub fn check_dir_light_mesh_visibility(
         Option<&ShadowFilteringMethod>,
     )>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
+    shadow_map: Res<DirectionalLightShadowMap>,
     mut cache: Local<EntityHashMap<EntityHashMap<DirectionalVisibilityView>>>,
 ) {
     let casters = &casters.0;
@@ -660,6 +662,13 @@ pub fn check_dir_light_mesh_visibility(
                             .zip(&cascade_config.bounds)
                             .zip(cascade_views)
                             .map(|((near, far), cascade)| {
+                                if let Some(region) = cascade.region {
+                                    return directional_shadow_region_bounds(
+                                        cascade,
+                                        region,
+                                        shadow_map.size,
+                                    );
+                                }
                                 directional_shadow_receiver_bounds(
                                     projection,
                                     transform,
@@ -948,6 +957,32 @@ fn directional_shadow_receiver_bounds(
         min: min - padding,
         max: max + padding,
         padding,
+    })
+}
+
+/// The bounds of the region of a cascade that stays in place. They stay as well, so
+/// that the set of casters changes only along with the casters.
+fn directional_shadow_region_bounds(
+    cascade: &Cascade,
+    region: URect,
+    size: usize,
+) -> Option<DirectionalShadowReceiverBounds> {
+    let clip_from_world = cascade.clip_from_world.as_dmat4();
+    if region.is_empty() || !clip_from_world.is_finite() || clip_from_world.row(3) != DVec4::W {
+        return None;
+    }
+    let clip = |texel: UVec2| {
+        let clip = texel.as_dvec2() * 2.0 / size as f64 - 1.0;
+        DVec2::new(clip.x, -clip.y)
+    };
+    let (a, b) = (clip(region.min), clip(region.max));
+    Some(DirectionalShadowReceiverBounds {
+        clip_from_world,
+        axes: Default::default(),
+        vertex_count: 0,
+        min: a.min(b),
+        max: a.max(b),
+        padding: DVec2::ZERO,
     })
 }
 
@@ -1684,6 +1719,7 @@ mod directional_shadow_receiver_tests {
             .collect();
         world.init_resource::<ShadowCasterTable>();
         world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<DirectionalLightShadowMap>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
         schedule.add_systems(
@@ -1837,6 +1873,50 @@ mod directional_shadow_receiver_tests {
     }
 
     #[test]
+    fn a_region_keeps_the_casters_that_can_be_drawn_into_it() {
+        // A map of 100 texels that shows 100 units, with its middle at the origin.
+        let cascade = Cascade {
+            world_from_cascade: Mat4::IDENTITY,
+            clip_from_cascade: Mat4::IDENTITY,
+            clip_from_world: Mat4::from_scale(Vec3::new(0.02, 0.02, 0.001)),
+            texel_size: 1.0,
+            region: None,
+        };
+        let region = URect::new(60, 10, 90, 40);
+        let bounds = directional_shadow_region_bounds(&cascade, region, 100).unwrap();
+        let outside = |x: f32, y: f32| {
+            let caster = ShadowCasterBounds::new(
+                &Aabb {
+                    center: Vec3A::ZERO,
+                    half_extents: Vec3A::ONE,
+                },
+                &GlobalTransform::from_xyz(x, y, 5000.0),
+            );
+            caster_is_outside_directional_shadow_receiver_bounds(&caster.unwrap(), &bounds)
+        };
+        // Texels count from the top, so the region is x 10..40 and y 10..40.
+        for (x, y) in [
+            (25.0, 25.0),
+            (9.5, 25.0),
+            (40.5, 25.0),
+            (25.0, 9.5),
+            (25.0, 40.5),
+        ] {
+            assert!(!outside(x, y), "{x} {y}");
+        }
+        for (x, y) in [
+            (8.5, 25.0),
+            (41.5, 25.0),
+            (25.0, 8.5),
+            (25.0, 41.5),
+            (25.0, -25.0),
+        ] {
+            assert!(outside(x, y), "{x} {y}");
+        }
+        assert!(directional_shadow_region_bounds(&cascade, URect::EMPTY, 100).is_none());
+    }
+
+    #[test]
     fn incremental_directional_visibility_reapplies_union_and_reconciles_sources() {
         let mut app = App::new();
         app.add_plugins(bevy_app::TaskPoolPlugin::default());
@@ -1871,6 +1951,7 @@ mod directional_shadow_receiver_tests {
             .collect();
         world.init_resource::<ShadowCasterTable>();
         world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<DirectionalLightShadowMap>();
         world.init_resource::<LocalShadowCasterPublication>();
         let mut schedule = Schedule::default();
         schedule.add_systems(
@@ -2056,6 +2137,7 @@ mod directional_shadow_receiver_tests {
         world.init_resource::<WrittenViewVisibility>();
         world.init_resource::<ShadowCasterTable>();
         world.init_resource::<DirectionalShadowCasterPublication>();
+        world.init_resource::<DirectionalLightShadowMap>();
         world.init_resource::<LocalShadowCasterPublication>();
         let place = placed(&mut random, 20.0);
         let camera = world

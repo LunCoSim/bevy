@@ -17,10 +17,16 @@
 //! material. The last ones are described too if their material says how
 //! ([`LodMorph`]).
 //!
-//! In the light of a spot light, most casters usually stand still while a few move.
-//! The casters at rest are then kept in a copy of the map. The pass starts from that
-//! copy and draws only the casters that move, which gives the same depths as drawing
-//! all of them. A copy exists only as long as it is of use.
+//! In the light of a spot light or a directional light, most casters usually stand
+//! still while a few move. The casters at rest are then kept in a copy of the map. The
+//! pass starts from that copy and draws only the casters that move, which gives the
+//! same depths as drawing all of them. A copy exists only as long as it is of use.
+//!
+//! The cascades of a directional light follow the camera, so their maps are kept only
+//! with a [`CascadeRest`](bevy_light::CascadeRest). A cascade is large, and to copy a
+//! whole one takes about as long as to draw it. So if nothing but a few moving casters
+//! has changed, the pass restores and draws only the part of the map that they left or
+//! entered.
 
 use core::{
     hash::{BuildHasher, Hash, Hasher},
@@ -42,7 +48,10 @@ use bevy_material::{
     },
     AlphaMode,
 };
-use bevy_math::{Affine3, Affine3A, Affine3Ext as _, DMat4, DVec4, Mat4, UVec4, Vec3};
+use bevy_math::{
+    Affine3, Affine3A, Affine3Ext as _, DMat4, DVec4, Mat4, URect, UVec2, UVec4, Vec3, Vec4,
+    Vec4Swizzles as _,
+};
 use bevy_mesh::Mesh;
 use bevy_platform::{collections::HashMap, hash::FixedHasher};
 use bevy_render::{
@@ -102,14 +111,37 @@ pub struct ShadowMapTolerance {
     /// off. For a caster it holds within 10 units of the origin of its mesh, and
     /// grows in proportion beyond that.
     pub distance: f32,
+    /// How far a point of a caster with a [`LodMorph`] can move at most while the camera
+    /// moves by one unit. Zero stands for an unknown value: such a caster may then
+    /// change with any motion of the camera.
+    pub lod_slope: f32,
     /// The distance in texels by which a map as a whole may be off because its light
-    /// has turned.
+    /// has turned. A caster in the map of a directional light may be off by it too,
+    /// if that is more than [`Self::distance`].
     pub texels: f32,
 }
 
 impl ShadowMapTolerance {
     /// The distance from the origin of a mesh within which [`Self::distance`] holds.
     const REACH: f32 = 10.0;
+
+    /// The tolerance for the casters of a directional light, whose texels are equally
+    /// large everywhere.
+    fn for_cascade(&self, place: &ShadowViewPlace) -> Self {
+        let width = 2.0 / place.clip_from_view.x_axis.x.abs();
+        Self {
+            distance: self
+                .distance
+                .max(self.texels * width / place.texels.max(1) as f32),
+            ..*self
+        }
+    }
+
+    /// Whether casters with a [`LodMorph`] still have about the same shape.
+    fn admits_lod_origin(&self, drawn: Vec3, now: Vec3) -> bool {
+        drawn == now
+            || self.lod_slope > 0.0 && self.lod_slope * now.distance(drawn) <= self.distance
+    }
 
     fn admits_caster(&self, drawn: &Affine3, now: &Affine3) -> bool {
         let turned = (0..3)
@@ -223,6 +255,22 @@ fn lod_morph_state(morph: &LodMorph, origin: Vec3, nearest: f32, farthest: f32) 
     state.finish()
 }
 
+/// The same for a mesh with a `VisibilityRange`, whose margins are `range`.
+fn visibility_range_state(range: Vec4, origin: Vec3, nearest: f32, farthest: f32) -> u64 {
+    let mut state = FixedHasher.build_hasher();
+    if nearest >= range.w || farthest < range.x {
+        0u8.hash(&mut state);
+    } else if (range.y <= 0.0 || nearest >= range.y) && farthest < range.z {
+        1u8.hash(&mut state);
+    } else {
+        2u8.hash(&mut state);
+        for value in range.to_array().into_iter().chain(origin.to_array()) {
+            value.to_bits().hash(&mut state);
+        }
+    }
+    state.finish()
+}
+
 /// Encloses the distances between `origin` and the points of a mesh, given the
 /// middle and half of the size of the mesh in its own space.
 fn distances(origin: Vec3, world_from_local: &Affine3, middle: Vec3, half: Vec3) -> (f32, f32) {
@@ -255,7 +303,11 @@ pub(crate) enum ShadowMapDrawing {
     Whole,
     /// By drawing the moving casters on top of the copy that holds the others, after
     /// drawing that copy if necessary.
-    OnCopy { draw_copy: bool },
+    OnCopy {
+        draw_copy: bool,
+        /// The offset and size in texels of the only part of the map that changes.
+        part: Option<UVec4>,
+    },
 }
 
 /// The pipelines that prepare a part of a texture layer before casters are drawn.
@@ -274,7 +326,7 @@ const COPIES_SUPPORTED: bool = !cfg!(all(
     not(feature = "webgpu")
 ));
 
-/// A copy of the map of a spot light that holds only the casters at rest.
+/// A copy of a shadow map that holds only the casters at rest.
 #[derive(Clone)]
 pub(crate) struct RestingCasters {
     pub(crate) view: TextureView,
@@ -285,13 +337,15 @@ pub(crate) struct RestingCasters {
     idle: u32,
 }
 
-/// The state of those casters of a spot light that are at rest.
+/// The state of those casters of a light that are at rest.
 struct CastersAtRest {
     /// Stands for the set of these casters.
     members: u64,
     morph_state: u64,
     revision: u64,
     place: ShadowViewPlace,
+    /// The number of frames for which they and the light have stayed.
+    frames: u32,
     /// Whether the map should be drawn on top of a copy of these casters.
     want_copy: bool,
 }
@@ -307,8 +361,18 @@ struct ShadowCasters {
     revision: u64,
     /// Whether the map can only change along with `revision` and the view.
     steady: bool,
-    /// For a spot light that has both moving casters and others.
+    /// For a light that has both moving casters and others.
     at_rest: Option<CastersAtRest>,
+    /// What differs from a map with an earlier revision, if that is known.
+    part: Option<ChangedPart>,
+}
+
+/// The part of a map that moving casters have left or entered.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ChangedPart {
+    /// The revision of the map that differs from the current one only here.
+    since: u64,
+    texels: URect,
 }
 
 /// What a layer of a shadow map texture holds.
@@ -327,6 +391,15 @@ enum ShadowMapContents {
 }
 
 impl ShadowMapContents {
+    /// The same with other casters.
+    fn with_casters(&self, revision: u64) -> Self {
+        let mut contents = self.clone();
+        if let Self::Drawn { casters, .. } = &mut contents {
+            *casters = revision;
+        }
+        contents
+    }
+
     /// Whether a layer that holds this needn't be drawn again to hold `now`.
     fn serves(&self, now: &Self, tolerance: &ShadowMapTolerance) -> bool {
         match (self, now) {
@@ -372,6 +445,11 @@ pub struct RetainedShadowMaps {
     pipelines: Option<ShadowTilePipelines>,
     /// Where each caster was before it moved by less than the tolerance.
     resting: MainEntityHashMap<Affine3>,
+    /// Where the casters of each cascade were when its map was last out of date, for
+    /// those that have moved since by less than its tolerance.
+    drifting: HashMap<RetainedViewEntity, MainEntityHashMap<Affine3>>,
+    /// Where each shadow view last took the camera to be for the shape of its casters.
+    lod_origins: HashMap<RetainedViewEntity, Vec3>,
     tolerance: ShadowMapTolerance,
     /// The passes read the world, so what they record needs a lock.
     layers: Mutex<HashMap<ShadowMapLayer, ShadowMapContents>>,
@@ -382,8 +460,85 @@ pub struct RetainedShadowMaps {
 
 /// The number of frames after which a caster that no longer moves counts as resting.
 const FRAMES_TO_REST: u32 = 30;
+/// The number of frames for which the casters at rest of a cascade must have stayed
+/// before they are copied. That takes longer than to draw the map.
+const FRAMES_TO_COPY_CASCADE: u32 = 8;
 /// The number of frames after which a copy that isn't of use is dropped.
 const FRAMES_TO_DROP_COPY: u32 = 60;
+
+/// Tells whether a caster is further from where it was than the tolerance admits.
+/// Otherwise that place is kept in `rest`.
+fn admit_motion(
+    rest: &mut MainEntityHashMap<Affine3>,
+    tolerance: &ShadowMapTolerance,
+    entity: MainEntity,
+    motion: Option<InstanceMotion>,
+) -> CasterChange {
+    let from = rest.remove(&entity);
+    let Some(motion) = motion else {
+        return CasterChange::Unknown;
+    };
+    let from = from.unwrap_or(motion.from);
+    if tolerance.admits_caster(&from, &motion.to) {
+        rest.insert(entity, from);
+        return CasterChange::None;
+    }
+    CasterChange::Moved(InstanceMotion {
+        from,
+        to: motion.to,
+    })
+}
+
+/// How a caster differs from what a map shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CasterChange {
+    /// By no more than the tolerance.
+    None,
+    Moved(InstanceMotion),
+    Unknown,
+}
+
+/// The texels of a cascade that a mesh covers, given the middle and half of its size in
+/// its own space, or `None` if they aren't known.
+fn covered_texels(
+    clip_from_world: &DMat4,
+    size: u32,
+    world_from_local: &Affine3,
+    middle: Vec3,
+    half: Vec3,
+) -> Option<URect> {
+    let clip_from_local =
+        *clip_from_world * Mat4::from(Affine3A::from(*world_from_local)).as_dmat4();
+    let middle = clip_from_local * middle.as_dvec3().extend(1.0);
+    let half = clip_from_local.abs() * half.as_dvec3().extend(0.0);
+    // Filtering and rounding can't reach further than this.
+    const BORDER: f64 = 2.0;
+    let texel = |clip: f64| (clip * 0.5 + 0.5) * f64::from(size);
+    let (x, y) = (middle.x, -middle.y);
+    let bounds = [
+        texel(x - half.x) - BORDER,
+        texel(y - half.y) - BORDER,
+        texel(x + half.x) + BORDER,
+        texel(y + half.y) + BORDER,
+    ];
+    if middle.w != 1.0 || !bounds.iter().all(|bound| bound.is_finite()) {
+        return None;
+    }
+    let edge = |bound: f64| bound.clamp(0.0, f64::from(size)) as u32;
+    Some(URect {
+        min: UVec2::new(edge(bounds[0].floor()), edge(bounds[1].floor())),
+        max: UVec2::new(edge(bounds[2].ceil()), edge(bounds[3].ceil())),
+    })
+}
+
+/// The part that encloses both. `URect::union` takes an empty one for a point.
+fn enclose(a: URect, b: URect) -> URect {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => a.union(b),
+    }
+}
 
 impl RetainedShadowMaps {
     /// The number of shadow maps that were drawn and that were kept in the most
@@ -444,17 +599,23 @@ impl RetainedShadowMaps {
     /// Whether a change of an instance changes the shadow maps that it is in.
     /// Several small motions add up.
     fn note_change(&mut self, entity: MainEntity, motion: Option<InstanceMotion>) -> bool {
-        if let Some(motion) = motion {
-            let rest = *self.resting.get(&entity).unwrap_or(&motion.from);
-            if self.tolerance.admits_caster(&rest, &motion.to) {
-                self.resting.insert(entity, rest);
-                return false;
-            }
-        }
-        self.resting.remove(&entity);
-        true
+        admit_motion(&mut self.resting, &self.tolerance, entity, motion) != CasterChange::None
     }
 
+    /// The same for the map of a cascade, whose tolerance depends on its texels.
+    fn note_change_in_cascade(
+        &mut self,
+        view: RetainedViewEntity,
+        tolerance: &ShadowMapTolerance,
+        entity: MainEntity,
+        motion: Option<InstanceMotion>,
+    ) -> CasterChange {
+        let drifting = self.drifting.entry(view).or_default();
+        admit_motion(drifting, tolerance, entity, motion)
+    }
+
+    /// Notes the state of the casters of a view. `part` is the part of the map that the
+    /// changes of single casters affect, if it is known.
     fn note_casters(
         &mut self,
         view: RetainedViewEntity,
@@ -463,7 +624,9 @@ impl RetainedShadowMaps {
         changed: bool,
         steady: bool,
         at_rest: Option<CastersAtRest>,
+        part: Option<URect>,
     ) {
+        let mut changed_part = None;
         let revision = match self.previous_casters.get(&view) {
             // A view that wasn't there in the previous frame has missed changes.
             Some(previous)
@@ -473,7 +636,21 @@ impl RetainedShadowMaps {
             {
                 previous.revision
             }
-            _ => {
+            previous => {
+                changed_part = previous
+                    .filter(|previous| {
+                        previous.phase_revision == phase_revision
+                            && previous.morph_state == morph_state
+                    })
+                    .zip(part)
+                    .map(|(previous, texels)| ChangedPart {
+                        since: previous.revision,
+                        texels,
+                    });
+                if changed_part.is_none() {
+                    // The map is drawn again, with all casters where they are now.
+                    self.drifting.remove(&view);
+                }
                 self.next_revision += 1;
                 self.next_revision
             }
@@ -486,6 +663,7 @@ impl RetainedShadowMaps {
                 revision,
                 steady,
                 at_rest,
+                part: changed_part,
             },
         );
     }
@@ -498,6 +676,7 @@ impl RetainedShadowMaps {
         morph_state: u64,
         place: ShadowViewPlace,
         changed: bool,
+        frames_to_copy: u32,
     ) -> CastersAtRest {
         let previous = self
             .previous_casters
@@ -507,20 +686,29 @@ impl RetainedShadowMaps {
                 !changed && previous.members == members && previous.morph_state == morph_state
             });
         match previous {
-            Some(previous) => CastersAtRest {
-                members,
-                morph_state,
-                revision: previous.revision,
+            Some(previous) => {
                 // While the light moves, a copy would be out of date in every frame.
-                want_copy: self.tolerance.admits_view(&previous.place, &place),
-                place,
-            },
+                let frames = if self.tolerance.admits_view(&previous.place, &place) {
+                    previous.frames.saturating_add(1)
+                } else {
+                    0
+                };
+                CastersAtRest {
+                    members,
+                    morph_state,
+                    revision: previous.revision,
+                    frames,
+                    want_copy: frames >= frames_to_copy,
+                    place,
+                }
+            }
             None => {
                 self.next_revision += 1;
                 CastersAtRest {
                     members,
                     morph_state,
                     revision: self.next_revision,
+                    frames: 0,
                     want_copy: false,
                     place,
                 }
@@ -539,20 +727,56 @@ impl RetainedShadowMaps {
         pipeline_cache: &PipelineCache,
     ) -> ShadowMapDrawing {
         let contents = self.contents(view, phase, scissor, pipeline_cache);
-        if !self.record(layer, contents) {
+        let part = contents
+            .as_ref()
+            .and_then(|contents| self.changed_part(layer, view, contents));
+        // Moving casters beside the drawn part of a map don't change it.
+        let unchanged = part.is_some_and(|part| part.is_empty());
+        if !self.record(layer, contents) || unchanged {
             self.kept.fetch_add(1, Ordering::Relaxed);
             return ShadowMapDrawing::Keep;
         }
         self.drawn.fetch_add(1, Ordering::Relaxed);
         let drawing = self
-            .admit_copy(view, phase, pipeline_cache)
+            .admit_copy(view, phase, scissor, pipeline_cache)
             .map_or(ShadowMapDrawing::Whole, |draw_copy| {
-                ShadowMapDrawing::OnCopy { draw_copy }
+                ShadowMapDrawing::OnCopy {
+                    draw_copy,
+                    part: part.filter(|_| !draw_copy).map(|part| {
+                        let size = part.size();
+                        UVec4::new(part.min.x, part.min.y, size.x, size.y)
+                    }),
+                }
             });
         if drawing != ShadowMapDrawing::Whole {
             self.on_copy.fetch_add(1, Ordering::Relaxed);
         }
         drawing
+    }
+
+    /// The only part in which a layer differs from `now`, if that is known.
+    fn changed_part(
+        &self,
+        layer: ShadowMapLayer,
+        view: &ExtractedView,
+        now: &ShadowMapContents,
+    ) -> Option<URect> {
+        let part = self.casters.get(&view.retained_view_entity)?.part?;
+        let ShadowMapContents::Drawn { scissor, .. } = now else {
+            return None;
+        };
+        let earlier = now.with_casters(part.since);
+        let layers = self.layers.lock().unwrap();
+        if !layers.get(&layer)?.serves(&earlier, &self.tolerance) {
+            return None;
+        }
+        Some(match scissor {
+            Some(scissor) => part.texels.intersect(URect {
+                min: scissor.xy(),
+                max: scissor.xy() + scissor.zw(),
+            }),
+            None => part.texels,
+        })
     }
 
     /// Returns `None` if a map must be drawn without a copy of the casters at rest, and
@@ -561,6 +785,7 @@ impl RetainedShadowMaps {
         &self,
         view: &ExtractedView,
         phase: &BinnedRenderPhase<Shadow>,
+        scissor: Option<UVec4>,
         pipeline_cache: &PipelineCache,
     ) -> Option<bool> {
         let casters = self.casters.get(&view.retained_view_entity)?;
@@ -571,7 +796,7 @@ impl RetainedShadowMaps {
             casters: at_rest.revision,
             pipelines: pipelines(phase, pipeline_cache, |key| !key.moving)?,
             place: ShadowViewPlace::new(view),
-            scissor: None,
+            scissor,
         };
         let mut copies = self.copies.lock().unwrap();
         let copy = copies.get_mut(&view.retained_view_entity)?;
@@ -679,32 +904,70 @@ impl MorphingCasters<'_, '_> {
             })
     }
 
-    /// The state of all such casters in a phase, and of those that are at rest, or
-    /// `None` if it isn't known for one of them.
+    /// The state of the casters in a phase that depend on where the camera is, and of
+    /// those among them that are at rest, or `None` if it isn't known for one.
     fn state(
         &self,
-        view: &RetainedViewEntity,
         phase: &BinnedRenderPhase<Shadow>,
+        origin: Vec3,
         mesh_instances: &RenderMeshInstances,
+        ranges: &RenderVisibilityRanges,
     ) -> Option<(u64, u64)> {
-        if phase
-            .batch_set_keys()
-            .all(|key| key.material_bind_group_index.is_none())
-        {
-            return Some((0, 0));
-        }
-        let origin = self.lod_origin(view);
-        phase
+        let morphs = phase
             .entities_in_batch_sets(|key| key.material_bind_group_index.is_some())
-            .try_fold((0u64, 0u64), |(all, at_rest), entity| {
-                let caster = self.caster_state(entity, origin, mesh_instances)?;
-                let moving = phase.batch_set_key(entity).is_some_and(|key| key.moving);
-                // The phase lists its casters in no fixed order.
-                Some((
-                    all.wrapping_add(caster),
-                    at_rest.wrapping_add(if moving { 0 } else { caster }),
-                ))
-            })
+            .map(|entity| (entity, self.caster_state(entity, origin, mesh_instances)));
+        let ranged = ranges.entities().filter_map(|entity| {
+            phase.batch_set_key(entity)?;
+            let range = ranges.margins(entity)?;
+            let state = self.ranged_state(entity, range, origin, mesh_instances);
+            Some((entity, state))
+        });
+        let (mut all, mut at_rest) = (0u64, 0u64);
+        // The phase lists its casters in no fixed order.
+        for (entity, state) in morphs.chain(ranged) {
+            let caster = state?;
+            all = all.wrapping_add(caster);
+            if !phase.batch_set_key(entity).is_some_and(|key| key.moving) {
+                at_rest = at_rest.wrapping_add(caster);
+            }
+        }
+        Some((all, at_rest))
+    }
+
+    fn ranged_state(
+        &self,
+        entity: MainEntity,
+        range: Vec4,
+        origin: Vec3,
+        mesh_instances: &RenderMeshInstances,
+    ) -> Option<u64> {
+        let (world_from_local, middle, half) = self.bounds(entity, mesh_instances)?;
+        // The range can also be measured from the origin of the mesh.
+        let (min, max) = (middle - half, middle + half);
+        let (min, max) = (min.min(Vec3::ZERO), max.max(Vec3::ZERO));
+        let (middle, half) = (0.5 * (min + max), 0.5 * (max - min));
+        let (nearest, farthest) = distances(origin, &world_from_local, middle, half);
+        let mut state = FixedHasher.build_hasher();
+        entity.hash(&mut state);
+        visibility_range_state(range, origin, nearest, farthest).hash(&mut state);
+        Some(state.finish())
+    }
+
+    /// Where a mesh is, and the middle and half of its size in its own space.
+    fn bounds(
+        &self,
+        entity: MainEntity,
+        mesh_instances: &RenderMeshInstances,
+    ) -> Option<(Affine3, Vec3, Vec3)> {
+        let instance = mesh_instances.render_mesh_queue_data(entity)?;
+        let mesh = self.meshes.get(instance.mesh_asset_id())?;
+        let world_from_local = get_mesh_instance_world_from_local(
+            entity,
+            instance.current_uniform_index,
+            mesh_instances,
+            self.instance_buffers.as_deref(),
+        );
+        Some((world_from_local, mesh.aabb_center, mesh.aabb_half_extents))
     }
 
     fn caster_state(
@@ -720,20 +983,8 @@ impl MorphingCasters<'_, '_> {
             return None;
         }
         let morph = material.lod_morph.as_ref()?;
-        let instance = mesh_instances.render_mesh_queue_data(entity)?;
-        let mesh = self.meshes.get(instance.mesh_asset_id())?;
-        let world_from_local = get_mesh_instance_world_from_local(
-            entity,
-            instance.current_uniform_index,
-            mesh_instances,
-            self.instance_buffers.as_deref(),
-        );
-        let (nearest, farthest) = distances(
-            origin,
-            &world_from_local,
-            mesh.aabb_center,
-            mesh.aabb_half_extents,
-        );
+        let (world_from_local, middle, half) = self.bounds(entity, mesh_instances)?;
+        let (nearest, farthest) = distances(origin, &world_from_local, middle, half);
         let mut state = FixedHasher.build_hasher();
         entity.hash(&mut state);
         lod_morph_state(morph, origin, nearest, farthest).hash(&mut state);
@@ -778,11 +1029,11 @@ pub fn note_shadow_casters(
         .unwrap()
         .retain(|layer, _| allocations.contains(layer));
 
-    let mut changed_casters = MainEntityHashSet::default();
+    let mut changed_casters = MainEntityHashMap::default();
     let mut moved_casters = MainEntityHashSet::default();
     let mut note_change = |entity: &MainEntity, motion: &Option<InstanceMotion>| {
         if retained.note_change(*entity, *motion) {
-            changed_casters.insert(*entity);
+            changed_casters.insert(*entity, *motion);
             if motion.is_some() || retained.is_moving(*entity) {
                 moved_casters.insert(*entity);
             }
@@ -802,6 +1053,13 @@ pub fn note_shadow_casters(
         .resting
         .retain(|entity, _| mesh_instances.mesh_asset_id(*entity).is_some());
 
+    retained
+        .drifting
+        .retain(|view, _| retained.previous_casters.contains_key(view));
+    retained
+        .lod_origins
+        .retain(|view, _| retained.previous_casters.contains_key(view));
+
     // The phases of this frame are full, so the next frame sorts the casters anew.
     retained.note_moving(&moved_casters);
 
@@ -814,13 +1072,30 @@ pub fn note_shadow_casters(
         let Some(phase) = phases.get(&view.retained_view_entity) else {
             continue;
         };
-        let morph_state = morphing.state(&view.retained_view_entity, phase, &mesh_instances);
+        let place = ShadowViewPlace::new(view);
+        let is_cascade = matches!(light, LightEntity::Directional { .. });
+        let tolerance = if is_cascade {
+            tolerance.for_cascade(&place)
+        } else {
+            *tolerance
+        };
+        let lod_origin = {
+            let now = morphing.lod_origin(&view.retained_view_entity);
+            let held = retained
+                .lod_origins
+                .entry(view.retained_view_entity)
+                .or_insert(now);
+            if !tolerance.admits_lod_origin(*held, now) {
+                *held = now;
+            }
+            *held
+        };
+        let morph_state = morphing.state(phase, lod_origin, &mesh_instances, &ranges);
         let steady = !occlusion_culling
             && phase.non_mesh_items.is_empty()
             && morph_state.is_some()
             && !skins.entities().any(|entity| phase.contains(entity))
-            && !morphs.entities().any(|entity| phase.contains(entity))
-            && !ranges.entities().any(|entity| phase.contains(entity));
+            && !morphs.entities().any(|entity| phase.contains(entity));
         let (morph_state, morph_state_at_rest) = morph_state.unwrap_or_default();
         let unknown_change = !steady
             // `added` holds every mesh whose data is uploaded in this frame.
@@ -830,16 +1105,48 @@ pub fn note_shadow_casters(
                 .any(|mesh| phase.contains_bin(&bin_key(*mesh)));
         let mut changed = unknown_change;
         let mut changed_at_rest = unknown_change;
-        for entity in &changed_casters {
-            if let Some(key) = phase.batch_set_key(*entity) {
-                changed = true;
-                changed_at_rest |= !key.moving;
+        let mut part = (is_cascade && !unknown_change).then_some(URect::EMPTY);
+        for (entity, motion) in &changed_casters {
+            let Some(key) = phase.batch_set_key(*entity) else {
+                continue;
+            };
+            if is_cascade {
+                let change = retained.note_change_in_cascade(
+                    view.retained_view_entity,
+                    &tolerance,
+                    *entity,
+                    *motion,
+                );
+                if change == CasterChange::None {
+                    continue;
+                }
+                part = part.and_then(|part| {
+                    let CasterChange::Moved(motion) = change else {
+                        return None;
+                    };
+                    let (_, middle, half) = morphing.bounds(*entity, &mesh_instances)?;
+                    let clip_from_world = place.clip_from_world();
+                    [motion.from, motion.to]
+                        .iter()
+                        .try_fold(part, |part, world_from_local| {
+                            covered_texels(
+                                &clip_from_world,
+                                place.texels,
+                                world_from_local,
+                                middle,
+                                half,
+                            )
+                            .map(|texels| enclose(part, texels))
+                        })
+                });
             }
+            changed = true;
+            changed_at_rest |= !key.moving;
         }
 
         let at_rest = (copies_allowed
             && steady
-            && matches!(light, LightEntity::Spot { .. })
+            && light.can_keep_resting_casters()
             && phase.batch_set_keys().any(|key| key.moving)
             && phase.batch_set_keys().any(|key| !key.moving))
         .then(|| {
@@ -852,8 +1159,13 @@ pub fn note_shadow_casters(
                 view.retained_view_entity,
                 members,
                 morph_state_at_rest,
-                ShadowViewPlace::new(view),
+                place,
                 changed_at_rest,
+                if is_cascade {
+                    FRAMES_TO_COPY_CASCADE
+                } else {
+                    1
+                },
             )
         });
         if at_rest.as_ref().is_some_and(|rest| rest.want_copy) {
@@ -884,6 +1196,7 @@ pub fn note_shadow_casters(
             changed,
             steady,
             at_rest,
+            part,
         );
     }
 
@@ -1001,6 +1314,7 @@ mod tests {
 
     const TOLERANCE: ShadowMapTolerance = ShadowMapTolerance {
         distance: 2.0e-5,
+        lod_slope: 1.0 / 32.0,
         texels: 1.0 / 64.0,
     };
 
@@ -1079,6 +1393,126 @@ mod tests {
         assert_ne!(state(&morph, 50.0), state(&other, 50.0));
     }
 
+    #[test]
+    fn a_caster_with_a_range_follows_the_camera_only_while_it_fades() {
+        let state = |range: Vec4, nearest: f32, x: f32| {
+            visibility_range_state(range, Vec3::X * x, nearest, nearest + 1.0)
+        };
+        let fades_out = Vec4::new(0.0, 0.0, 50.0, 60.0);
+        let near = state(fades_out, -0.1, 1.0);
+        assert_eq!(state(fades_out, 48.0, 2.0), near);
+        let gone = state(fades_out, 60.0, 1.0);
+        assert_ne!(gone, near);
+        assert_eq!(state(fades_out, 90.0, 2.0), gone);
+        for nearest in [49.5, 55.0, 59.9] {
+            let fading = state(fades_out, nearest, 1.0);
+            assert!(fading != near && fading != gone);
+            assert_ne!(state(fades_out, nearest, 2.0), fading);
+        }
+        let fades_in = Vec4::new(10.0, 20.0, 50.0, 60.0);
+        assert_eq!(state(fades_in, 5.0, 1.0), gone);
+        assert_eq!(state(fades_in, 30.0, 1.0), near);
+        for nearest in [9.5, 19.0] {
+            assert_ne!(state(fades_in, nearest, 1.0), state(fades_in, nearest, 2.0));
+        }
+    }
+
+    #[test]
+    fn a_caster_in_a_cascade_may_be_off_by_a_part_of_a_texel() {
+        // A cascade of 2048 texels that is 204.8 units wide: a texel is 0.1 units.
+        let mut cascade = place(Affine3A::IDENTITY);
+        cascade.clip_from_view = Mat4::from_scale(Vec3::splat(2.0 / 204.8));
+        let tolerance = TOLERANCE.for_cascade(&cascade);
+        assert!((tolerance.distance - 0.1 / 64.0).abs() < 1.0e-6);
+        let exact = ShadowMapTolerance::default().for_cascade(&cascade);
+        assert_eq!(exact, ShadowMapTolerance::default());
+
+        let entity = MainEntity::from(Entity::from_raw_u32(7).unwrap());
+        let step = |from: f32, to: f32| {
+            Some(InstanceMotion {
+                from: Affine3::from_translation(Vec3::X * from),
+                to: Affine3::from_translation(Vec3::X * to),
+            })
+        };
+        let mut maps = RetainedShadowMaps::default();
+        let mut frame = |motion: Option<InstanceMotion>| {
+            let change = maps.note_change_in_cascade(view(), &tolerance, entity, motion);
+            let changed = change != CasterChange::None;
+            maps.note_casters(view(), 1, 0, changed, true, None, None);
+            core::mem::swap(&mut maps.casters, &mut maps.previous_casters);
+            maps.casters.clear();
+            maps.previous_casters[&view()].revision
+        };
+        let first = frame(step(0.0, 0.0));
+        assert_eq!(frame(step(0.0, 1.0e-3)), first);
+        let moved = frame(step(1.0e-3, 2.0e-3));
+        assert_ne!(moved, first, "small motions add up");
+        assert_eq!(
+            frame(step(2.0e-3, 3.0e-3)),
+            moved,
+            "counted from the new map"
+        );
+        assert_eq!(frame(step(3.0e-3, 1.0e-3)), moved, "swaying about it");
+        assert_ne!(frame(None), moved, "another mesh");
+    }
+
+    #[test]
+    fn a_morphing_caster_waits_until_the_camera_has_moved_enough() {
+        // A point moves by 1/32 of the way of the camera, so by less than 2e-5.
+        assert!(TOLERANCE.admits_lod_origin(Vec3::ZERO, Vec3::X * 6.0e-4));
+        assert!(!TOLERANCE.admits_lod_origin(Vec3::ZERO, Vec3::X * 7.0e-4));
+        assert!(!TOLERANCE.admits_lod_origin(Vec3::ZERO, Vec3::NAN));
+        let unknown = ShadowMapTolerance {
+            lod_slope: 0.0,
+            ..TOLERANCE
+        };
+        assert!(!unknown.admits_lod_origin(Vec3::ZERO, Vec3::X * 1.0e-9));
+        assert!(unknown.admits_lod_origin(Vec3::ONE, Vec3::ONE));
+    }
+
+    #[test]
+    fn a_mesh_covers_the_texels_that_its_box_projects_to() {
+        // A map of 100 texels that shows 100 units, with its middle at the origin.
+        let clip_from_world = DMat4::from_scale(bevy_math::DVec3::new(0.02, 0.02, 0.001));
+        let covered = |x, y, half| {
+            let place = Affine3::from_translation(Vec3::new(x, y, 300.0));
+            covered_texels(&clip_from_world, 100, &place, Vec3::ZERO, Vec3::splat(half))
+        };
+        // The box and a border of 2 texels. Texels count from the top.
+        let texels = covered(10.5, 20.5, 1.0).unwrap();
+        assert_eq!(texels, URect::new(57, 26, 64, 33));
+        assert_eq!(covered(-50.0, 50.0, 5.0).unwrap(), URect::new(0, 0, 7, 7));
+        assert!(
+            covered(90.0, 0.0, 1.0).unwrap().is_empty(),
+            "beside the map"
+        );
+        assert!(covered(f32::NAN, 0.0, 1.0).is_none());
+        assert_eq!(enclose(URect::EMPTY, texels), texels);
+        assert_eq!(enclose(texels, URect::EMPTY), texels);
+    }
+
+    #[test]
+    fn a_part_is_known_only_if_nothing_but_moving_casters_has_changed() {
+        let texels = URect::new(1, 2, 3, 4);
+        let mut maps = RetainedShadowMaps::default();
+        let mut frame = |phase, morph, changed, part| {
+            maps.note_casters(view(), phase, morph, changed, true, None, part);
+            core::mem::swap(&mut maps.casters, &mut maps.previous_casters);
+            maps.casters.clear();
+            let casters = &maps.previous_casters[&view()];
+            (casters.revision, casters.part)
+        };
+        let (first, part) = frame(1, 0, true, Some(texels));
+        assert_eq!(part, None, "there was no map");
+        let (second, part) = frame(1, 0, true, Some(texels));
+        let since = first;
+        assert_eq!(part, Some(ChangedPart { since, texels }));
+        assert_eq!(frame(1, 0, false, Some(URect::EMPTY)), (second, None));
+        assert_eq!(frame(2, 0, true, Some(texels)).1, None, "other casters");
+        assert_eq!(frame(2, 1, true, Some(texels)).1, None, "another shape");
+        assert_eq!(frame(2, 1, true, None).1, None, "an unknown change");
+    }
+
     fn drawn(casters: u64, x: f32) -> Option<ShadowMapContents> {
         Some(ShadowMapContents::Drawn {
             view: view(),
@@ -1121,7 +1555,7 @@ mod tests {
             core::mem::swap(&mut maps.casters, &mut maps.previous_casters);
             maps.casters.clear();
             if present {
-                maps.note_casters(view(), phase, 0, changed, true, None);
+                maps.note_casters(view(), phase, 0, changed, true, None, None);
             }
             maps.casters.get(&view()).map(|casters| casters.revision)
         };
@@ -1201,9 +1635,9 @@ mod tests {
         let mut maps = RetainedShadowMaps::default();
         let mut frame = |maps: &mut RetainedShadowMaps, members, x: f32, changed| {
             let place = place(Affine3A::from_translation(Vec3::X * x));
-            let rest = maps.note_casters_at_rest(view(), members, 0, place, changed);
+            let rest = maps.note_casters_at_rest(view(), members, 0, place, changed, 1);
             let wanted = rest.want_copy;
-            maps.note_casters(view(), 1, 0, true, true, Some(rest));
+            maps.note_casters(view(), 1, 0, true, true, Some(rest), None);
             core::mem::swap(&mut maps.casters, &mut maps.previous_casters);
             maps.casters.clear();
             wanted
