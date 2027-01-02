@@ -98,6 +98,10 @@ wgpu_wrapper! {
     struct WgpuPipelineLayout(PipelineLayout);
 
     struct WgpuShaderModule(ShaderModule);
+
+    /// The store of compiled pipelines of the driver.
+    #[derive(Clone, Debug)]
+    struct DriverCache(wgpu::PipelineCache);
 }
 
 #[derive(Default)]
@@ -236,7 +240,7 @@ pub struct PipelineCache {
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
-    driver_cache: Option<wgpu::PipelineCache>,
+    driver_cache: Option<DriverCache>,
 }
 
 impl PipelineCache {
@@ -305,7 +309,7 @@ impl PipelineCache {
     /// Set it again in [`RenderStartup`](crate::RenderStartup): a recovered device has a new
     /// [`PipelineCache`].
     pub fn set_driver_cache(&mut self, driver_cache: Option<wgpu::PipelineCache>) {
-        self.driver_cache = driver_cache;
+        self.driver_cache = driver_cache.map(DriverCache::new);
     }
 
     /// Get the state of a cached render pipeline.
@@ -672,7 +676,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: driver_cache.as_ref(),
+                    cache: driver_cache.as_deref(),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -735,7 +739,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: driver_cache.as_ref(),
+                    cache: driver_cache.as_deref(),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -874,7 +878,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: driver_cache.as_ref(),
+                    cache: driver_cache.as_deref(),
                 };
 
                 Ok(Pipeline::MeshPipeline(
